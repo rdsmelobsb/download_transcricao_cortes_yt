@@ -11,8 +11,11 @@ Esta skill define a arquitetura, os contratos de dados e as regras operacionais 
 
 * `temp/`: Diretório central de entrada e trabalho. Armazena vídeos baixados (`<YYYYMMDD>_<video_id>_<titulo>.mp4` ou `<job_id>_raw.mp4`) e suas transcrições correspondentes (`.srt`).
 * `temp/tarefas_corte.json`: **Manifesto acumulativo e fonte única de verdade** dos cortes. Gerado pelo `analisar_srt.py`, atualizado pelo `cortes.py` e finalizado pelo `publicar_youtube.py` / `publicar_kwai.py`. Cada item tem `id` estável (`<video_id>_<n>`), `ordem`, `horario_sugerido`, `nome`, `video_path`, `title`, `start`, `end`, `titulo_capa`, `texto_publicacao`, `hashtags`, `status` (`pendente` → `renderizado` → `publicado`), `criado_em`, `arquivo_final`, `modo`, `youtube_video_id`, `youtube_url`, `publicado_kwai` e `kwai_publicado_em`.
-* `publicar_youtube.py` + `agendador.py`: Upload e agendamento sem colisões no YouTube via API v3 (OAuth2), com espaçamento mínimo de 120 min, rotação temática diária e transbordo automático.
-* `publicar_kwai.py`: Publicação no app Android do Kwai (`com.kwai.video`) via ADB + `uiautomator2` (auto-conecta em celular USB ou BlueStacks `127.0.0.1:6610`), com Score Kwai, envio determinístico via `ACTION_SEND`, espera dinâmica de processamento e flag `--sim`.
+* `manifesto.py`: Centralizador de leitura e escrita atômica do manifesto usando lockfile (`temp/.manifesto.lock`). Use sempre `manifesto.atualizar_campos()` ou `manifesto.atualizar_tarefa()` para evitar concorrência e sobrescrita de dados entre o publicador do YouTube e do Kwai.
+* `ponderador_fila.py`: Motor de scoring térmico dinâmico e multicritério (Afinidade 35% + Temperatura 25% + Frescor 25% + Packaging 15%). Detecta breaking news, transmissões ao vivo e figuras de alto apelo político (Lula, Janones, Bolsonaro, STF, Haddad) para repriorizar e furar filas de cortes estocados.
+* `reagendador_youtube.py`: Reagendador inteligente do YouTube via Data API v3 (`videos.update(status.publishAt)`). Permite que cortes quentes empurrem cortes frios já agendados para datas futuras gastando apenas 50 unidades de cota por swap.
+* `publicar_youtube.py` + `agendador.py`: Upload e agendamento sem colisões no YouTube via API v3 (OAuth2), com espaçamento mínimo de 120 min, rotação temática diária, transbordo automático e verificação automática de reorganização de grade.
+* `publicar_kwai.py`: Publicação no app Android do Kwai (`com.kwai.video`) via ADB + `uiautomator2` (auto-conecta em celular USB ou BlueStacks `127.0.0.1:6610`), canal **Mathilda News** (`#MathildaNews` e `/sdcard/Movies/MathildaNews/`), com Score Kwai térmico, envio determinístico via `ACTION_SEND`, espera dinâmica de processamento e flag `--sim`.
 * `avaliar_metricas.py` + `avaliar_metricas_kwai.py`: Auditoria de métricas reais do YouTube (`yt-dlp` paralelo) e do Kwai (ADB), gerando dashboards (`relatorio_desempenho_yt.md` e `relatorio_desempenho_kwai.md`) e retroalimentando `analisar_srt.py` via `prompts/padroes_vencedores.json` e `prompts/padroes_vencedores_kwai.json`.
 * `validador_packaging.py`: Linter PT-BR de CTR (`yt-package`) acoplado ao `analisar_srt.py` que garante complementaridade entre `title` e `titulo_capa`.
 * `pesquisar_virais.py`: Radar semanal de outliers políticos BR usando `.agent/skills/yt-viral/swipe.py` (salva `cortes_prontos/outliers_politica_br.md`).
@@ -94,31 +97,34 @@ Selecionar o modo adequado ao vídeo:
 * **Modo `4` (`vertical_com_blur`):** Combina Modo `1` + filtros `delogo` do Modo `3`. Ideal para vídeos reaproveitados com marcas d'água centrais/inferiores.
 * **Modo `5` (`vertical_tela_cheia`):** Crop 9:16 puro em tela cheia (1080x1920) sem barras pretas. Ideal para falas solo centralizadas.
 
-### Etapa 5: Publicação e Agendamento Automático no YouTube (`publicar_youtube.py` + `agendador.py`)
+### Etapa 5: Publicação, Agendamento e Reorganização no YouTube (`publicar_youtube.py` + `agendador.py` + `reagendador_youtube.py`)
 
 * **Autenticação:** Lê `client_secrets.json` na primeira execução e salva a sessão em `token.json`.
 * **Agendador Anti-Canibalização (`agendador.py`):** Lê todos os slots já ocupados (`agendado_para_brt` / `agendado_para_utc`) no manifesto, garante espaçamento mínimo de **120 minutos (2h)** entre quaisquer dois Shorts, intercala vídeos de origens diferentes (Round-Robin / rotação por faixa) para não repetir tema no mesmo dia e faz transbordo automático do estoque para os dias seguintes.
+* **Reorganização Dinâmica de Fila (`reagendador_youtube.py`):** Antes de agendar novos vídeos, compara os cortes recém-renderizados com os agendados futuros no YouTube. Se um corte quente (score térmico $\ge 85$, breaking/live) superar um corte agendado por mais de 12 pontos, realiza o remanejamento automático de slots via `videos.update(status.publishAt)`, antecipando a pauta urgente para hoje/amanhã nos horários nobres (11:30, 17:30 ou 20:30).
 * **Comandos:**
-  * `python publicar_youtube.py --simular` (exibe o calendário completo antes de subir qualquer vídeo)
+  * `python publicar_youtube.py --simular` (exibe a reorganização proposta e o calendário completo antes de subir)
   * `python publicar_youtube.py --agenda` (mostra os cortes futuros já programados)
-  * `python publicar_youtube.py --todos --por-dia 3 --limite 6` (sobe até 6 cortes respeitando a cota diária, distribuindo 3/dia sem colisões)
-  * `python publicar_youtube.py --todos --por-dia 5` (modo alto volume: 5 slots/dia — `09:00`, `12:00`, `15:30`, `18:30`, `21:30`; aceita de 1 a 6 ou `--slots "09:00,13:00,18:00"`)
+  * `python publicar_youtube.py --todos --por-dia 6 --limite 3` (reorganiza se necessário e sobe os próximos 3 cortes sem colisões)
+  * `python publicar_youtube.py --sem-reorganizar` (desativa a verificação e troca de slots futuros)
 * **Opções adicionais:** `--privado`, `--imediato`, `--amanha`, `--intervalo-min N`, `--sem-intercalar`.
-* **Atualização de Estado:** Após cada upload, grava `status: "publicado"`, `youtube_video_id`, `youtube_url`, `agendado_para_brt` e `agendado_para_utc` no manifesto. Se atingir `quotaExceeded`, encerra graciosamente preservando os demais cortes como `renderizado` para o dia seguinte.
-* **Cota da API do YouTube:** Cada upload consome 1.600 unidades da cota diária (10.000 unidades). Limite máximo gratuito: **6 vídeos por dia**.
+* **Atualização de Estado:** Após cada upload, grava `status: "publicado"`, `youtube_video_id`, `youtube_url`, `agendado_para_brt` e `agendado_para_utc` atomicamente no manifesto. Se atingir `quotaExceeded`, encerra graciosamente preservando os demais cortes como `renderizado` para o dia seguinte.
+* **Cota da API do YouTube:** Cada upload consome 1.600 unidades da cota diária (10.000 unidades). Um reagendamento via `videos.update` consome apenas 50 unidades. Limite máximo gratuito: **6 uploads por dia**.
 
 ### Etapa 6: Publicação Automatizada no Kwai via Android (`publicar_kwai.py`)
 
 * **Por que Android ADB e não Web:** O Kwai não oferece portal web aberto de upload (`kwai.com/creator` retorna 404). O script usa `uiautomator2` + `adbutils` (que já inclui `adb.exe` embutido no `venv`).
-* **Seleção Inteligente (Score Kwai):** Pontua cortes pendentes (`publicado_kwai != true`) priorizando duração entre 45s e 75s, gatilhos de capa e diversidade temática (evita múltiplos cortes do mesmo vídeo de origem no mesmo lote).
+* **Canal e Identidade:** Canal **Mathilda News** (`#MathildaNews`). Destino temporário no aparelho: `/sdcard/Movies/MathildaNews/`.
+* **Seleção Inteligente (Score Kwai Térmico):** Pontua cortes pendentes (`publicado_kwai != true`) priorizando duração entre 45s e 75s, gatilhos de capa, **temperatura de pauta (lives/Lula/Janones)**, **frescor temporal** e diversidade temática. Cortes quentes furam a fila do `--top N` automaticamente.
 * **Fluxo Determinístico (`ACTION_SEND` + MediaStore):**
-  1. Envia o `.mp4` via `adb push` para `/sdcard/Movies/PoliticaDireta/` e consulta o MediaStore (`content://media/external/video/media/<_id>`). **Nunca selecionar vídeos pela galeria do Kwai**, pois o app salva cópias exportadas com timestamp mais recente causando duplicatas.
+  1. Envia o `.mp4` via `adb push` para `/sdcard/Movies/MathildaNews/` e consulta o MediaStore (`content://media/external/video/media/<_id>`). **Nunca selecionar vídeos pela galeria do Kwai**, pois o app salva cópias exportadas com timestamp mais recente causando duplicatas.
   2. Dispara `am start -a android.intent.action.SEND -t video/mp4 --eu android.intent.extra.STREAM <content_uri> -n com.kwai.video/com.kscorp.oversea.platform.router.ui.UriRouterActivity -f 0x1`.
-  3. **Resource-IDs nativos calibrados (`com.kwai.video`):** `v_cut_next` (Próximo no corte) → `music_close_view` (remove música automática) → `edit_next_button` (Próximo na edição) → `editor` (cola legenda via `set_clipboard` + `input keyevent 279` / `KEYCODE_PASTE` para manter acentos PT-BR, depois `back`) → `post` (Publicar).
-  4. Atualiza `publicado_kwai: true` e `kwai_publicado_em` no manifesto e remove o `.mp4` temporário da pasta `/sdcard/Movies/PoliticaDireta/`.
+  3. **Resource-IDs nativos calibrados (`com.kwai.video`):** `v_cut_next` (Próximo no corte) → `music_close_view` (remove música automática) → `edit_next_button` (Próximo na edição) → `editor` (cola legenda via `set_clipboard` + `input keyevent 279` / `KEYCODE_PASTE` para manter acentos PT-BR, depois `back`) → `post` (clique no botão laranja inferior na metade inferior da tela).
+  4. Atualiza `publicado_kwai: true` e `kwai_publicado_em` atomicamente no manifesto e remove o `.mp4` temporário de `/sdcard/Movies/MathildaNews/`.
 * **Comandos:**
   * `python publicar_kwai.py --top 1 --preparar` (envia e cola legenda, pausando antes de publicar)
-  * `python publicar_kwai.py --top 3` (publicação automática em lote com intervalo anti-bot)
+  * `python publicar_kwai.py --top 3 --sim` (publicação automática em lote com confirmação de envio e intervalo anti-bot)
+  * `python publicar_kwai.py --ids <id1> <id2>` (publica cortes específicos informados)
   * `python publicar_kwai.py --inspecionar` (lista textos e resource-ids da tela atual do celular)
 
 ### Etapa 7: Auditoria de Métricas e Retroalimentação IA (`avaliar_metricas.py`)
