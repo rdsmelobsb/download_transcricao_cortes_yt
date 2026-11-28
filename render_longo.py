@@ -80,8 +80,9 @@ def criar_cartela_abertura(
         "ffmpeg", "-y",
         "-loop", "1", "-i", str(img_cartela),
         "-i", str(audio_path),
+        "-r", "30",
         "-c:v", "libx264", "-tune", "stillimage", "-preset", "fast", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "192k",
+        "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
         "-t", str(duracao_segundos),
         str(output_video_path),
     ]
@@ -98,20 +99,38 @@ def cortar_trecho_video(
     fim_seg: float,
     output_path: Path,
 ) -> Path:
-    """Recorta o bloco central em 16:9 mantendo resolução original e áudio sincronizado."""
+    """Recorta o bloco central em 16:9 normalizando para 1080p 30fps 48kHz stereo."""
     duracao = fim_seg - inicio_seg
     cmd = [
         "ffmpeg", "-y",
         "-ss", str(inicio_seg),
         "-i", str(video_origem),
         "-t", str(duracao),
-        "-vf", "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2:black",
-        "-c:v", "libx264", "-preset", "fast", "-crf", "20",
-        "-c:a", "aac", "-b:a", "192k",
+        "-vf", "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2:black,fps=30",
+        "-c:v", "libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
         str(output_path),
     ]
     subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     return output_path
+
+
+def normalizar_vinheta_16x9(vinheta_origem: Path) -> Path:
+    """Normaliza uma vinheta (ex: 720p 24fps) para 1920x1080 30fps 48kHz stereo com cache em temp/."""
+    cache_path = TEMP_DIR / f"norm_{vinheta_origem.name}"
+    if cache_path.exists() and cache_path.stat().st_mtime >= vinheta_origem.stat().st_mtime:
+        return cache_path
+
+    cmd = [
+        "ffmpeg", "-y",
+        "-i", str(vinheta_origem),
+        "-vf", "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2:black,fps=30",
+        "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+        str(cache_path),
+    ]
+    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    return cache_path
 
 
 def concatenar_videos(lista_videos: list[Path], video_final: Path) -> Path:
@@ -187,8 +206,8 @@ def renderizar_video_longo(
     # 3. Vinheta de Abertura (se existir em assets/vinheta/abertura_16x9.mp4)
     vinheta_abertura = ASSETS_DIR / "abertura_16x9.mp4"
     if vinheta_abertura.exists():
-        print("✨ Vinheta de abertura detectada! Adicionando à montagem...")
-        partes_para_concatenar.append(vinheta_abertura)
+        print("✨ Vinheta de abertura detectada! Normalizando e adicionando à montagem...")
+        partes_para_concatenar.append(normalizar_vinheta_16x9(vinheta_abertura))
 
     # 4. Bloco principal de conteúdo
     print(f"📹 [3/4] Extraindo bloco principal ({int((fim_seg - inicio_seg)/60)} minutos)...")
@@ -199,8 +218,8 @@ def renderizar_video_longo(
     # 5. Vinheta de Encerramento (se existir)
     vinheta_encerramento = ASSETS_DIR / "encerramento_16x9.mp4"
     if vinheta_encerramento.exists():
-        print("✨ Vinheta de encerramento detectada! Adicionando à montagem...")
-        partes_para_concatenar.append(vinheta_encerramento)
+        print("✨ Vinheta de encerramento detectada! Normalizando e adicionando à montagem...")
+        partes_para_concatenar.append(normalizar_vinheta_16x9(vinheta_encerramento))
 
     # Concatenação final
     video_saida = OUTPUT_DIR / f"longo_{nome_identificador}.mp4"
