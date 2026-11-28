@@ -84,9 +84,12 @@ def obter_servico_youtube():
 # 3. UTILITÁRIOS DE METADADOS
 # =====================================================================
 
-def formatar_titulo_shorts(titulo: str) -> str:
-    """Garante a tag #Shorts no título e respeita o limite de 100 caracteres."""
-    t = titulo.strip()
+def formatar_titulo_video(tarefa: dict[str, Any]) -> str:
+    """Formata o título respeitando o limite de 100 caracteres. Se for Short, inclui #Shorts."""
+    t = tarefa.get("title", "Vídeo Política Direta").strip()
+    if tarefa.get("tipo") == "longo":
+        return t[:100]
+
     if "#Shorts" not in t and "#shorts" not in t:
         if len(t) + len(" #Shorts") <= 100:
             t = f"{t} #Shorts"
@@ -105,10 +108,14 @@ def formatar_descricao_completa(tarefa: dict[str, Any]) -> str:
         partes.append(texto_pub)
 
     hashtags = tarefa.get("hashtags", "").strip()
+    eh_longo = tarefa.get("tipo") == "longo"
+
     if hashtags:
-        partes.append(f"\n{hashtags} #Shorts")
+        tag_final = hashtags if eh_longo else f"{hashtags} #Shorts"
+        partes.append(f"\n{tag_final}")
     else:
-        partes.append("\n#PolíticaDireta #Shorts")
+        tag_padrao = "#PolíticaDireta #Notícias" if eh_longo else "#PolíticaDireta #Shorts"
+        partes.append(f"\n{tag_padrao}")
 
     return "\n\n".join(partes)
 
@@ -147,11 +154,13 @@ def fazer_upload_corte(
         print(f"❌ Erro [{tarefa['id']}]: Arquivo de vídeo renderizado não encontrado!")
         return None
 
-    titulo_final = formatar_titulo_shorts(tarefa.get("title", "Corte Política Direta"))
+    titulo_final = formatar_titulo_video(tarefa)
     descricao_final = formatar_descricao_completa(tarefa)
+    eh_longo = tarefa.get("tipo") == "longo"
 
     tags_brutas = re.findall(r"#(\w+)", tarefa.get("hashtags", ""))
-    tags = list(dict.fromkeys(tags_brutas + ["PolíticaDireta", "Shorts"]))
+    tag_padrao = ["PolíticaDireta", "Notícias"] if eh_longo else ["PolíticaDireta", "Shorts"]
+    tags = list(dict.fromkeys(tags_brutas + tag_padrao))
 
     body: dict[str, Any] = {
         "snippet": {
@@ -203,7 +212,25 @@ def fazer_upload_corte(
 
     video_id = response.get("id")
     print("\n✅ Upload concluído com sucesso!")
-    print(f"🔗 Link do Short: https://youtube.com/shorts/{video_id}\n")
+    if eh_longo:
+        print(f"🔗 Link do Vídeo: https://youtube.com/watch?v={video_id}")
+    else:
+        print(f"🔗 Link do Short: https://youtube.com/shorts/{video_id}")
+
+    # Upload de Thumbnail se fornecida (para vídeos longos)
+    thumb_path_str = tarefa.get("thumbnail_path")
+    if thumb_path_str:
+        p_thumb = BASE_DIR / thumb_path_str
+        if p_thumb.exists():
+            print(f"🖼️ Enviando thumbnail personalizada: {p_thumb.name}...")
+            try:
+                media_thumb = MediaFileUpload(str(p_thumb), mimetype="image/jpeg")
+                youtube.thumbnails().set(videoId=video_id, media_body=media_thumb).execute()
+                print("✅ Thumbnail definida com sucesso!")
+            except Exception as e:
+                print(f"⚠️ Erro ao definir thumbnail: {e}")
+
+    print()
     return video_id
 
 
