@@ -24,6 +24,8 @@ from googleapiclient.http import MediaFileUpload
 
 import agendador
 import manifesto
+import ponderador_fila
+import reagendador_youtube
 
 # =====================================================================
 # 1. CONFIGURAÇÃO E ESCOPO OAUTH
@@ -281,6 +283,11 @@ def main() -> None:
         help="Exibe os cortes futuros já agendados no manifesto e encerra.",
     )
     parser.add_argument(
+        "--sem-reorganizar",
+        action="store_true",
+        help="Desativa a verificação e reagendamento inteligente de cortes quentes no YouTube.",
+    )
+    parser.add_argument(
         "--min-afinidade",
         type=int,
         default=75,
@@ -370,15 +377,20 @@ def main() -> None:
     if barrados_afinidade > 0:
         print(f"🛡️  Portão editorial: {barrados_afinidade} corte(s) retido(s) por afinidade < {args.min_afinidade}/100.")
 
-    # Prioriza Frescor + Afinidade + Packaging CTR (40% frescor + 40% afinidade + 20% packaging)
-    def _score_prioridade_yt(tarefa: dict[str, Any]) -> tuple[float, str]:
-        idade_h = _idade_horas(tarefa)
-        frescor = max(0.0, 100.0 - idade_h * 0.75)
-        afin = float(tarefa.get("nota_afinidade") if tarefa.get("nota_afinidade") is not None else 80)
-        pack = float(tarefa.get("packaging_score") if tarefa.get("packaging_score") is not None else 85)
-        return (round(0.40 * frescor + 0.40 * afin + 0.20 * pack, 2), str(tarefa.get("criado_em", "")))
+    # Prioriza via Ponderador Dinâmico (Afinidade 35% + Urgência/Temperatura 25% + Frescor 25% + Packaging 15%)
+    renderizadas = ponderador_fila.rankear_tarefas(renderizadas, agora=agora_dt)
 
-    renderizadas.sort(key=_score_prioridade_yt, reverse=True)
+    # Reorganiza slots no YouTube caso existam cortes novos mais quentes que os agendados futuros
+    if not args.sem_reorganizar and not args.ids:
+        try:
+            reagendador_youtube.reorganizar_grade_youtube(
+                tarefas_manifesto=tarefas,
+                cortes_novos_renderizados=renderizadas,
+                simular=args.simular,
+                agora=agora_dt,
+            )
+        except Exception as e:
+            print(f"⚠️ Aviso ao verificar reorganização de grade: {e}")
 
     if not renderizadas:
         print("⚠️ Nenhum corte elegível com status 'renderizado' encontrado no manifesto!")

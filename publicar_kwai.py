@@ -19,6 +19,7 @@ import adbutils
 import uiautomator2 as u2
 
 import manifesto
+import ponderador_fila
 
 # =====================================================================
 # 1. CONFIGURAÇÕES GERAIS
@@ -74,6 +75,15 @@ def calcular_score_kwai(tarefa: dict[str, Any]) -> float:
     pack_score = tarefa.get("packaging_score")
     if pack_score is not None:
         score += (float(pack_score) - 80.0) * 0.3
+
+    # Bônus térmico do ponderador de fila (breaking news, lives, figuras de alto apelo)
+    temp_pauta = ponderador_fila.calcular_temperatura_pauta(tarefa)
+    score += (temp_pauta - 50.0) * 0.4
+
+    # Bônus por frescor temporal (prioriza notícias recentes sobre estoque antigo)
+    idade_h = ponderador_fila.calcular_idade_horas(tarefa)
+    frescor = ponderador_fila.calcular_frescor(idade_h)
+    score += (frescor - 50.0) * 0.3
 
     return round(score, 1)
 
