@@ -646,6 +646,7 @@ def main() -> None:
         disponiveis = [
             t for t in tarefas
             if t.get("status") in [manifesto.STATUS_RENDERIZADO, manifesto.STATUS_PUBLICADO]
+            and t.get("tipo") != "longo"
             and not t.get("publicado_kwai", False)
             and t.get("categoria_editorial") != "FORA_DO_NICHO"
             and (t.get("nota_afinidade") is None or int(t.get("nota_afinidade")) >= 75)

@@ -15,12 +15,27 @@ import argparse
 import os
 import subprocess
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
 LOGS_DIR = BASE_DIR / "logs"
 LOCK_FILE = BASE_DIR / "temp" / ".pipeline_kwai.lock"
+YOUTUBE_LOCK_FILE = BASE_DIR / "temp" / ".pipeline_youtube.lock"
+
+
+def _aguardar_pipeline_youtube(log_file: Path) -> None:
+    """Aguarda o pipeline_youtube finalizar antes de iniciar o pipeline_kwai."""
+    while YOUTUBE_LOCK_FILE.exists():
+        idade_seg = datetime.now().timestamp() - YOUTUBE_LOCK_FILE.stat().st_mtime
+        if idade_seg >= 3 * 3600:
+            break  # Lock órfão
+        msg = f"[{datetime.now().strftime('%H:%M:%S')}] ⏳ Aguardando pipeline_youtube finalizar...\n"
+        print(msg, end="", flush=True)
+        with log_file.open("a", encoding="utf-8") as lf:
+            lf.write(msg)
+        time.sleep(30)
 
 
 def _adquirir_lock() -> bool:
@@ -105,6 +120,7 @@ def main() -> None:
         lf.write(banner)
 
     try:
+        _aguardar_pipeline_youtube(log_file)
         cmd_pub = [py, "publicar_kwai.py", "--top", str(args.top), "--sim"]
         if args.serial:
             cmd_pub.extend(["--serial", args.serial])
