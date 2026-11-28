@@ -14,7 +14,9 @@ Esta skill define a arquitetura, os contratos de dados e as regras operacionais 
 * `manifesto.py`: Centralizador de leitura e escrita atômica do manifesto usando lockfile (`temp/.manifesto.lock`). Use sempre `manifesto.atualizar_campos()` ou `manifesto.atualizar_tarefa()` para evitar concorrência e sobrescrita de dados entre o publicador do YouTube e do Kwai.
 * `ponderador_fila.py`: Motor de scoring térmico dinâmico e multicritério (Afinidade 35% + Temperatura 25% + Frescor 25% + Packaging 15%). Detecta breaking news, transmissões ao vivo e figuras de alto apelo político (Lula, Janones, Bolsonaro, STF, Haddad) para repriorizar e furar filas de cortes estocados.
 * `reagendador_youtube.py`: Reagendador inteligente do YouTube via Data API v3 (`videos.update(status.publishAt)`). Permite que cortes quentes empurrem cortes frios já agendados para datas futuras gastando apenas 50 unidades de cota por swap.
-* `publicar_youtube.py` + `agendador.py`: Upload e agendamento sem colisões no YouTube via API v3 (OAuth2), com espaçamento mínimo de 120 min, rotação temática diária, transbordo automático e verificação automática de reorganização de grade.
+* `render_longo.py` + `gerar_thumbnail_longo.py`: Montagem de vídeos longos 16:9 (`1920x1080`, `30 fps`, `48000 Hz` estéreo) com gancho inicial, cartela Pillow + narração neural (`edge-tts pt-BR-AntonioNeural`), vinhetas e geração automática de thumbnail (`1280x720`).
+* `assets/vinheta/`: Vinhetas oficiais do canal (`abertura_16x9.mp4`, `encerramento_16x9.mp4` para longos e `selo_9x16.mp4` para Shorts no YouTube).
+* `publicar_youtube.py` + `agendador.py`: Upload e agendamento sem colisões no YouTube via API v3 (OAuth2), com espaçamento mínimo de 120 min, rotação temática diária, transbordo automático, upload de thumbnail (`thumbnails.set`) e anexo de `selo_9x16.mp4` apenas nos Shorts do YouTube.
 * `publicar_kwai.py`: Publicação no app Android do Kwai (`com.kwai.video`) via ADB + `uiautomator2` (auto-conecta em celular USB ou BlueStacks `127.0.0.1:6610`), canal **Mathilda News** (`#MathildaNews` e `/sdcard/Movies/MathildaNews/`), com Score Kwai térmico, envio determinístico via `ACTION_SEND`, espera dinâmica de processamento e flag `--sim`.
 * `avaliar_metricas.py` + `avaliar_metricas_kwai.py`: Auditoria de métricas reais do YouTube (`yt-dlp` paralelo) e do Kwai (ADB), gerando dashboards (`relatorio_desempenho_yt.md` e `relatorio_desempenho_kwai.md`) e retroalimentando `analisar_srt.py` via `prompts/padroes_vencedores.json` e `prompts/padroes_vencedores_kwai.json`.
 * `validador_packaging.py`: Linter PT-BR de CTR (`yt-package`) acoplado ao `analisar_srt.py` que garante complementaridade entre `title` e `titulo_capa`.
@@ -114,6 +116,8 @@ Selecionar o modo adequado ao vídeo:
 ### Etapa 6: Publicação Automatizada no Kwai via Android (`publicar_kwai.py`)
 
 * **Por que Android ADB e não Web:** O Kwai não oferece portal web aberto de upload (`kwai.com/creator` retorna 404). O script usa `uiautomator2` + `adbutils` (que já inclui `adb.exe` embutido no `venv`).
+* **Sincronização YouTube → Kwai (`pipeline_kwai.py`):** Aguarda automaticamente `temp/.pipeline_youtube.lock` liberar (`_aguardar_pipeline_youtube()`) antes de iniciar o Kwai, garantindo execução sequencial.
+* **Filtro de Longos:** `publicar_kwai.py` ignora automaticamente tarefas com `tipo == "longo"` e não aplica vinhetas.
 * **Canal e Identidade:** Canal **Mathilda News** (`#MathildaNews`). Destino temporário no aparelho: `/sdcard/Movies/MathildaNews/`.
 * **Seleção Inteligente (Score Kwai Térmico):** Pontua cortes pendentes (`publicado_kwai != true`) priorizando duração entre 45s e 75s, gatilhos de capa, **temperatura de pauta (lives/Lula/Janones)**, **frescor temporal** e diversidade temática. Cortes quentes furam a fila do `--top N` automaticamente.
 * **Fluxo Determinístico (`ACTION_SEND` + MediaStore):**
@@ -139,6 +143,7 @@ Selecionar o modo adequado ao vídeo:
 
 ## 3. Regras de Segurança e Governança
 
+* **Invariante FFmpeg (`concat`) e Cartelas:** Antes de usar `ffmpeg -f concat`, normalizar todos os blocos para o mesmo padrão (`30 fps`, `48000 Hz`, `2 canais` estéreo e mesma resolução) para não corromper áudio nem esticar duração. No Windows, gerar cartelas com **Pillow (`PIL`)** + `ffmpeg -loop 1` em vez de `drawtext` com caminhos de fonte.
 * Nunca apagar arquivos da pasta `temp/` nem limpar `historico_downloads.txt` ou `historico_srt_analisados.txt` sem solicitação explícita.
 * **Scripts em execução:** se o usuário avisar que está executando um script, limitar-se a leitura e diagnóstico; não editar arquivos nem rodar comandos que interfiram até ele liberar.
 * **Fontes de conteúdo:** ao adicionar ou ativar canais em `canais.json`, lembrar o usuário de confirmar que tem licença/autorização para reutilizar o conteúdo (direitos autorais e política de conteúdo reutilizado do YouTube).
