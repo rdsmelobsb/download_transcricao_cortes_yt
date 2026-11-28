@@ -9,6 +9,7 @@ atualiza o manifesto com data/hora exata de publicação.
 
 import argparse
 import re
+import subprocess
 import sys
 import time
 from datetime import datetime
@@ -138,6 +139,56 @@ def localizar_arquivo_video(tarefa: dict[str, Any]) -> Optional[Path]:
 # 4. UPLOAD DO VÍDEO NO YOUTUBE
 # =====================================================================
 
+def _anexar_selo_youtube_short(caminho_video: Path, id_tarefa: str) -> tuple[Path, bool]:
+    """
+    Anexa assets/vinheta/selo_9x16.mp4 ao final do Short apenas para o upload do YouTube,
+    mantendo o arquivo original em cortes_prontos/ limpo para o Kwai.
+    Retorna (caminho_para_upload, eh_temporario).
+    """
+    selo = BASE_DIR / "assets" / "vinheta" / "selo_9x16.mp4"
+    if not selo.exists():
+        return caminho_video, False
+
+    temp_dir = BASE_DIR / "temp"
+    temp_dir.mkdir(parents=True, exist_ok=True)
+    selo_norm = temp_dir / "norm_selo_9x16.mp4"
+
+    if not selo_norm.exists() or selo_norm.stat().st_mtime < selo.stat().st_mtime:
+        subprocess.run([
+            "ffmpeg", "-y", "-i", str(selo),
+            "-vf", "scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black,fps=30",
+            "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+            str(selo_norm),
+        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+    short_norm = temp_dir / f"norm_yt_{id_tarefa}.mp4"
+    subprocess.run([
+        "ffmpeg", "-y", "-i", str(caminho_video),
+        "-vf", "scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black,fps=30",
+        "-c:v", "libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+        str(short_norm),
+    ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+    lista_txt = temp_dir / f"concat_yt_{id_tarefa}.txt"
+    lista_txt.write_text(
+        f"file '{short_norm.resolve().as_posix()}'\nfile '{selo_norm.resolve().as_posix()}'\n",
+        encoding="utf-8",
+    )
+    saida_yt = temp_dir / f"yt_upload_{id_tarefa}.mp4"
+    subprocess.run([
+        "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(lista_txt),
+        "-c", "copy", "-movflags", "+faststart", str(saida_yt),
+    ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+    for tmp in (short_norm, lista_txt):
+        if tmp.exists():
+            tmp.unlink()
+
+    return saida_yt, True
+
+
 def fazer_upload_corte(
     youtube,
     tarefa: dict[str, Any],
@@ -187,11 +238,22 @@ def fazer_upload_corte(
         body["status"]["privacyStatus"] = "public"
         print("📢 Status: Público imediato")
 
-    print(f"📤 Fazendo upload de '{caminho_video.name}'...")
+    caminho_upload = caminho_video
+    eh_temp_yt = False
+    if not eh_longo:
+        try:
+            caminho_upload, eh_temp_yt = _anexar_selo_youtube_short(caminho_video, tarefa["id"])
+            if eh_temp_yt:
+                print("✨ Selo 9:16 anexado ao final do Short para o YouTube!")
+        except Exception as e:
+            print(f"⚠️ Aviso ao anexar selo 9:16 (enviando sem selo): {e}")
+            caminho_upload, eh_temp_yt = caminho_video, False
+
+    print(f"📤 Fazendo upload de '{caminho_upload.name}'...")
     print(f"📌 Título: {titulo_final}")
 
     media = MediaFileUpload(
-        str(caminho_video),
+        str(caminho_upload),
         mimetype="video/mp4",
         resumable=True,
         chunksize=1024 * 1024 * 4,  # Chunks de 4MB
@@ -211,6 +273,11 @@ def fazer_upload_corte(
             print(f"   Progresso do envio: {progresso}%", end="\r")
 
     video_id = response.get("id")
+    if eh_temp_yt and caminho_upload.exists():
+        try:
+            caminho_upload.unlink()
+        except OSError:
+            pass
     print("\n✅ Upload concluído com sucesso!")
     if eh_longo:
         print(f"🔗 Link do Vídeo: https://youtube.com/watch?v={video_id}")
