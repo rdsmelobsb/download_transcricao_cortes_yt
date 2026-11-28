@@ -91,6 +91,61 @@ def salvar(tarefas: list[dict[str, Any]]) -> None:
     os.replace(tmp, MANIFESTO_FILE)
 
 
+def atualizar_campos(updates_by_id: dict[str, dict[str, Any]]) -> int:
+    """
+    Atualiza apenas campos específicos por ID diretamente sobre a versão mais
+    recente do manifesto em disco (evita que processos concorrentes sobrescrevam
+    alterações alheias, como YouTube x Kwai).
+    """
+    if not updates_by_id:
+        return 0
+
+    import time
+
+    TEMP_DIR.mkdir(parents=True, exist_ok=True)
+    lock_path = TEMP_DIR / ".manifesto.lock"
+    inicio = time.time()
+    adquirido = False
+    while time.time() - inicio < 15.0:
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.close(fd)
+            adquirido = True
+            break
+        except FileExistsError:
+            # Remove lock órfão com mais de 30s
+            try:
+                if time.time() - lock_path.stat().st_mtime > 30.0:
+                    lock_path.unlink(missing_ok=True)
+                    continue
+            except OSError:
+                pass
+            time.sleep(0.1)
+
+    try:
+        tarefas = carregar()
+        atualizados = 0
+        for t in tarefas:
+            tid = t.get("id")
+            if tid in updates_by_id:
+                t.update(updates_by_id[tid])
+                atualizados += 1
+        if atualizados > 0:
+            salvar(tarefas)
+        return atualizados
+    finally:
+        if adquirido:
+            try:
+                lock_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def atualizar_tarefa(tarefa_id: str, campos: dict[str, Any]) -> bool:
+    """Atalho para atualizar apenas os campos de uma única tarefa no manifesto."""
+    return atualizar_campos({tarefa_id: campos}) > 0
+
+
 def _e_legado(tarefa: dict[str, Any]) -> bool:
     return not isinstance(tarefa.get("id"), str) or "status" not in tarefa
 

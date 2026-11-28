@@ -692,9 +692,13 @@ def main() -> None:
                         remover_video_temporario_android(serial, destino_remoto)
 
             if marcar:
+                kwai_em = manifesto.agora_iso()
                 tarefa["publicado_kwai"] = True
-                tarefa["kwai_publicado_em"] = manifesto.agora_iso()
-                manifesto.salvar(tarefas)
+                tarefa["kwai_publicado_em"] = kwai_em
+                manifesto.atualizar_tarefa(
+                    tarefa["id"],
+                    {"publicado_kwai": True, "kwai_publicado_em": kwai_em},
+                )
                 postados += 1
                 print(f"✅ Corte [{tarefa['id']}] registrado como publicado no manifesto!")
 

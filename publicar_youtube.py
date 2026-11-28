@@ -349,7 +349,7 @@ def main() -> None:
                 ativos_timing.append(t)
         if expirados_ids:
             if not args.simular:
-                manifesto.salvar(tarefas)
+                manifesto.atualizar_campos({tid: {"status": manifesto.STATUS_EXPIRADO} for tid in expirados_ids})
             acao_ttl = "expirariam" if args.simular else "expirado(s) e arquivado(s)"
             print(f"⏳ Timing TTL ({args.max_idade_dias}d): {len(expirados_ids)} corte(s) antigo(s) {acao_ttl} ({manifesto.STATUS_EXPIRADO}).")
         renderizadas_com_arquivo = ativos_timing
@@ -492,14 +492,17 @@ def main() -> None:
             continue
 
         if video_id:
-            tarefa["status"] = manifesto.STATUS_PUBLICADO
-            tarefa["youtube_video_id"] = video_id
-            tarefa["youtube_url"] = f"https://youtube.com/shorts/{video_id}"
-            tarefa["publicado_em"] = manifesto.agora_iso()
+            campos_yt: dict[str, Any] = {
+                "status": manifesto.STATUS_PUBLICADO,
+                "youtube_video_id": video_id,
+                "youtube_url": f"https://youtube.com/shorts/{video_id}",
+                "publicado_em": manifesto.agora_iso(),
+            }
             if agendar and dt_brt and iso_utc:
-                tarefa["agendado_para_brt"] = dt_brt.strftime("%Y-%m-%d %H:%M")
-                tarefa["agendado_para_utc"] = iso_utc
-            manifesto.salvar(tarefas)
+                campos_yt["agendado_para_brt"] = dt_brt.strftime("%Y-%m-%d %H:%M")
+                campos_yt["agendado_para_utc"] = iso_utc
+            tarefa.update(campos_yt)
+            manifesto.atualizar_tarefa(tarefa["id"], campos_yt)
             publicados_com_sucesso += 1
 
             # Pausa de 3 segundos entre chamadas de API por cortesia
