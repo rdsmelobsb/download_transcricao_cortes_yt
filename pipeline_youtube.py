@@ -144,6 +144,15 @@ def main() -> None:
             log_file,
         )
 
+        cmd_longo = [py, "curadoria_longos.py", "--limite", "1"]
+        if args.simular:
+            cmd_longo.append("--simular")
+        _executar_etapa(
+            "5.5/6 Curadoria e Renderização de Vídeo Longo 16:9",
+            cmd_longo,
+            log_file,
+        )
+
         cmd_pub = [
             py, "publicar_youtube.py",
             "--todos",
