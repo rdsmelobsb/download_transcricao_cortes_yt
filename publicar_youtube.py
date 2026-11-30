@@ -498,7 +498,15 @@ def main() -> None:
             print(f"❌ Nenhum corte renderizado encontrado para os IDs informados: {args.ids}")
             sys.exit(1)
     elif args.todos or args.simular:
-        selecionadas = renderizadas
+        if args.limite and args.limite >= 2:
+            longos_disp = [t for t in renderizadas if t.get("tipo") == "longo"]
+            shorts_disp = [t for t in renderizadas if t.get("tipo") != "longo"]
+            if longos_disp:
+                selecionadas = longos_disp[:1] + shorts_disp[: args.limite - 1]
+            else:
+                selecionadas = renderizadas
+        else:
+            selecionadas = renderizadas
     else:
         print("===================================================")
         print("       CORTES PRONTOS PARA POSTAR NO YOUTUBE       ")
