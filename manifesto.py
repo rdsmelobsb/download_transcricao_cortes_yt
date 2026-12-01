@@ -260,6 +260,10 @@ def substituir_cortes_do_video(
             "categoria_editorial",
             "justificativa_afinidade",
             "packaging_score",
+            "resumo_topo_seo",
+            "queries_busca",
+            "tags_seo",
+            "seo_score",
         ):
             if campo_extra in corte and corte[campo_extra] is not None:
                 item[campo_extra] = corte[campo_extra]

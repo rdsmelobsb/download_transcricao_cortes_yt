@@ -18,6 +18,7 @@ with warnings.catch_warnings():
 # =====================================================================
 
 import manifesto
+import otimizador_youtube_ptbr
 import validador_packaging
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -264,17 +265,43 @@ def analisar_srt_com_gemini(
 
         justificativa = str(item.get("justificativa_afinidade", "")).strip()
         aprovado = nota_afin >= min_afinidade and categoria != "FORA_DO_NICHO"
+        title_str = str(item.get("title", "")).strip()
+        texto_pub_str = str(item.get("texto_publicacao", "")).strip()
+
+        resumo_topo = str(item.get("resumo_topo_seo") or "").strip()
+        if not resumo_topo and texto_pub_str:
+            resumo_topo = texto_pub_str.split("\n\n")[0].strip()[:200]
+
+        queries_raw = item.get("queries_busca") or []
+        if isinstance(queries_raw, str):
+            queries_busca = [q.strip() for q in queries_raw.split(",") if q.strip()][:3]
+        elif isinstance(queries_raw, list):
+            queries_busca = [str(q).strip() for q in queries_raw if str(q).strip()][:3]
+        else:
+            queries_busca = []
+
+        seo_res = otimizador_youtube_ptbr.validar_seo_youtube(
+            title=title_str,
+            descricao_topo=resumo_topo,
+            queries_busca=queries_busca,
+            tags_seo=item.get("tags_seo"),
+            eh_longo=False,
+        )
 
         cortes_normalizados.append({
             "horario_sugerido": horario,
             "nome": limpar_nome_curto(str(item.get("nome", f"Corte {idx}"))),
             "video_path": video_filename,
-            "title": str(item.get("title", "")).strip(),
+            "title": title_str,
             "start": start_val,
             "end": end_val,
             "titulo_capa": str(item.get("titulo_capa", "")).strip(),
-            "texto_publicacao": str(item.get("texto_publicacao", "")).strip(),
+            "texto_publicacao": texto_pub_str,
             "hashtags": normalizar_hashtags(item.get("hashtags")),
+            "resumo_topo_seo": resumo_topo,
+            "queries_busca": queries_busca,
+            "tags_seo": seo_res["tags_limpas"],
+            "seo_score": seo_res["score"],
             "nota_afinidade": nota_afin,
             "categoria_editorial": categoria,
             "justificativa_afinidade": justificativa,
@@ -283,6 +310,8 @@ def analisar_srt_com_gemini(
 
     if cortes_normalizados:
         validador_packaging.imprimir_relatorio_lote(cortes_normalizados)
+        seo_scores = ", ".join(f"{c['seo_score']}/100" for c in cortes_normalizados)
+        print(f"🔎 Validação SEO PT-BR (yt-seo): [{seo_scores}]")
     return cortes_normalizados
 
 
