@@ -8,6 +8,7 @@ atualiza o manifesto com data/hora exata de publicação.
 """
 
 import argparse
+import os
 import re
 import subprocess
 import sys
@@ -25,8 +26,8 @@ from googleapiclient.http import MediaFileUpload
 
 import agendador
 import manifesto
+import otimizador_youtube_ptbr
 import ponderador_fila
-import reagendador_youtube
 
 # =====================================================================
 # 1. CONFIGURAÇÃO E ESCOPO OAUTH
@@ -97,26 +98,65 @@ def formatar_titulo_video(tarefa: dict[str, Any]) -> str:
     return t[:100]
 
 
-def formatar_descricao_completa(tarefa: dict[str, Any]) -> str:
-    """Monta a descrição do vídeo com contextualização, citações e hashtags."""
-    partes = []
-    titulo_capa = tarefa.get("titulo_capa", "").strip()
-    if titulo_capa:
-        partes.append(f"{titulo_capa}\n")
+CTA_TELEGRAM_URL_PADRAO = "https://t.me/promosgeektech"
 
-    texto_pub = tarefa.get("texto_publicacao", "").strip()
-    if texto_pub:
+
+def obter_cta_telegram_longo() -> str:
+    """Retorna o bloco de CTA para Telegram (usado apenas em vídeos longos 16:9)."""
+    url = os.getenv("CTA_TELEGRAM_URL", CTA_TELEGRAM_URL_PADRAO).strip()
+    if not url:
+        return ""
+    return f"📲 Ofertas e achados selecionados no nosso Telegram: {url}"
+
+
+def construir_url_youtube(video_id: str, eh_longo: bool) -> str:
+    """Retorna a URL canônica do YouTube diferenciando vídeo longo (watch) e Short."""
+    if eh_longo:
+        return f"https://youtube.com/watch?v={video_id}"
+    return f"https://youtube.com/shorts/{video_id}"
+
+
+def montar_tags_youtube(tarefa: dict[str, Any]) -> list[str]:
+    """Combina tags_seo + hashtags da tarefa respeitando 15 tags e <= 480 chars."""
+    eh_longo = tarefa.get("tipo") == "longo"
+    tags_seo = list(tarefa.get("tags_seo") or [])
+    tags_hash = re.findall(r"#(\w+)", tarefa.get("hashtags", ""))
+    tags_padrao = ["PolíticaDireta", "Notícias"] if eh_longo else ["PolíticaDireta", "Shorts"]
+    return otimizador_youtube_ptbr.limpar_tags_seo(
+        tags_seo + tags_hash + tags_padrao,
+        max_tags=15,
+        max_chars_total=480,
+    )
+
+
+def formatar_descricao_completa(tarefa: dict[str, Any]) -> str:
+    """Monta a descrição otimizada (yt-seo + capítulos + CTA Telegram só em longos)."""
+    eh_longo = tarefa.get("tipo") == "longo"
+    partes: list[str] = []
+
+    topo = (tarefa.get("resumo_topo_seo") or "").strip() or (tarefa.get("titulo_capa") or "").strip()
+    if topo:
+        partes.append(topo)
+
+    if eh_longo:
+        cta = obter_cta_telegram_longo()
+        if cta:
+            partes.append(cta)
+        cap_txt = (tarefa.get("capitulos_texto") or "").strip()
+        if cap_txt:
+            partes.append(f"📌 CAPÍTULOS:\n{cap_txt}")
+
+    texto_pub = (tarefa.get("texto_publicacao") or "").strip()
+    if texto_pub and texto_pub != topo:
         partes.append(texto_pub)
 
-    hashtags = tarefa.get("hashtags", "").strip()
-    eh_longo = tarefa.get("tipo") == "longo"
-
+    hashtags = (tarefa.get("hashtags") or "").strip()
     if hashtags:
         tag_final = hashtags if eh_longo else f"{hashtags} #Shorts"
-        partes.append(f"\n{tag_final}")
+        partes.append(tag_final)
     else:
         tag_padrao = "#PolíticaDireta #Notícias" if eh_longo else "#PolíticaDireta #Shorts"
-        partes.append(f"\n{tag_padrao}")
+        partes.append(tag_padrao)
 
     return "\n\n".join(partes)
 
@@ -209,9 +249,7 @@ def fazer_upload_corte(
     descricao_final = formatar_descricao_completa(tarefa)
     eh_longo = tarefa.get("tipo") == "longo"
 
-    tags_brutas = re.findall(r"#(\w+)", tarefa.get("hashtags", ""))
-    tag_padrao = ["PolíticaDireta", "Notícias"] if eh_longo else ["PolíticaDireta", "Shorts"]
-    tags = list(dict.fromkeys(tags_brutas + tag_padrao))
+    tags = montar_tags_youtube(tarefa)
 
     body: dict[str, Any] = {
         "snippet": {
@@ -279,10 +317,7 @@ def fazer_upload_corte(
         except OSError:
             pass
     print("\n✅ Upload concluído com sucesso!")
-    if eh_longo:
-        print(f"🔗 Link do Vídeo: https://youtube.com/watch?v={video_id}")
-    else:
-        print(f"🔗 Link do Short: https://youtube.com/shorts/{video_id}")
+    print(f"🔗 Link: {construir_url_youtube(video_id, eh_longo)}")
 
     # Upload de Thumbnail se fornecida (para vídeos longos)
     thumb_path_str = tarefa.get("thumbnail_path")
@@ -477,6 +512,7 @@ def main() -> None:
     # Reorganiza slots no YouTube caso existam cortes novos mais quentes que os agendados futuros
     if not args.sem_reorganizar and not args.ids:
         try:
+            import reagendador_youtube
             reagendador_youtube.reorganizar_grade_youtube(
                 tarefas_manifesto=tarefas,
                 cortes_novos_renderizados=renderizadas,
@@ -606,10 +642,11 @@ def main() -> None:
             continue
 
         if video_id:
+            eh_longo_item = tarefa.get("tipo") == "longo"
             campos_yt: dict[str, Any] = {
                 "status": manifesto.STATUS_PUBLICADO,
                 "youtube_video_id": video_id,
-                "youtube_url": f"https://youtube.com/shorts/{video_id}",
+                "youtube_url": construir_url_youtube(video_id, eh_longo_item),
                 "publicado_em": manifesto.agora_iso(),
             }
             if agendar and dt_brt and iso_utc:
