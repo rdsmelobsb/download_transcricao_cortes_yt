@@ -127,3 +127,110 @@ def imprimir_relatorio_lote(cortes: list[dict[str, Any]]) -> None:
         print(f"   {selo} [{c.get('horario_sugerido', '--:--')}] Score {r['score']:>3}/100 ({r['chars']} chars) | {c.get('title', '')[:58]}")
         for cod, msg in r["alertas"]:
             print(f"       ⚠️  [{cod}] {msg}")
+
+
+LIMITE_LONGO = 100
+LONGO_DESKTOP_IDEAL = 60
+
+_SIGLAS_PERMITIDAS = {
+    "STF", "PGR", "PEC", "INSS", "MEI", "PIX", "EAD", "CPF", "SUS", "AGU", "EBC",
+    "ONU", "COP", "CPI", "BNDES", "IBGE", "PIB", "BC", "PF", "PM", "DF", "RJ",
+    "SP", "MG", "RS", "EUA", "PL", "MP",
+}
+
+
+def avaliar_packaging_longo(
+    title: str,
+    linha_principal: str,
+    linha_secundaria: str,
+    selo_destaque: str = "",
+) -> dict[str, Any]:
+    """Avalia a qualidade de CTR do par (title × thumbnail 16:9) para vídeos longos."""
+    t = (title or "").strip()
+    n = len(t)
+    alertas: list[tuple[str, str]] = []
+    pontos_fortes: list[str] = []
+
+    if n > LIMITE_LONGO:
+        alertas.append(("tamanho", f"{n} chars — excede limite de {LIMITE_LONGO} chars"))
+    elif n > LONGO_DESKTOP_IDEAL:
+        alertas.append(("desktop", f"{n} chars — busca desktop pode truncar após ~{LONGO_DESKTOP_IDEAL} chars"))
+    else:
+        pontos_fortes.append(f"{n} chars (cabe inteiro na busca desktop)")
+
+    palavras_caps = [w.strip(".,!?:;'\"()") for w in t.split() if len(w.strip(".,!?:;'\"()")) > 2]
+    caps = [w for w in palavras_caps if w.isupper() and w not in _SIGLAS_PERMITIDAS]
+    if len(caps) > 2:
+        alertas.append(("caps", f"{len(caps)} palavras em CAIXA ALTA — use no máximo 2 para destaque"))
+    elif 1 <= len(caps) <= 2:
+        pontos_fortes.append(f"ênfase equilibrada ({len(caps)} palavra(s) em caixa alta)")
+
+    vagas = [w for w in re.findall(r"[a-z]+", _normalizar(t)) if w in VAGAS_PT]
+    if vagas:
+        alertas.append(("vago", f"termo genérico ({', '.join(sorted(set(vagas)))}) — troque por dado concreto"))
+
+    nums = re.findall(r"(?:R\$\s*)?\d[\d.,]*%?", t)
+    if nums:
+        pontos_fortes.append(f"traz dado concreto ({', '.join(nums[:2])})")
+    if t.endswith("?"):
+        pontos_fortes.append("usa pergunta aberta que gera curiosidade")
+
+    texto_thumb = f"{(linha_principal or '').strip()} {(linha_secundaria or '').strip()}".strip()
+    if texto_thumb:
+        tw = set(_palavras_relevantes(t))
+        hw = set(_palavras_relevantes(texto_thumb))
+        compartilhadas = tw & hw
+        taxa_overlap = (len(compartilhadas) / len(hw)) if hw else 0.0
+        if len(compartilhadas) >= 2 and taxa_overlap >= 0.40:
+            alertas.append((
+                "duplicado",
+                f"thumbnail repete o título em ({', '.join(sorted(compartilhadas))}) — capa deve complementar",
+            ))
+        else:
+            pontos_fortes.append("título e thumbnail são complementares")
+
+        qtd_palavras = len(re.findall(r"[a-zA-ZÀ-Úà-ú0-9]+", texto_thumb))
+        if qtd_palavras > 7:
+            alertas.append(("thumb-longa", f"thumbnail tem {qtd_palavras} palavras (ideal <= 6 para leitura no feed)"))
+        elif qtd_palavras >= 2:
+            pontos_fortes.append(f"thumbnail curta e legível ({qtd_palavras} palavras)")
+
+        vagas_thumb = [w for w in re.findall(r"[a-z]+", _normalizar(texto_thumb)) if w in VAGAS_PT]
+        if vagas_thumb:
+            alertas.append(("vago-thumb", f"termo genérico na thumbnail ({', '.join(sorted(set(vagas_thumb)))})"))
+
+    score = max(0, min(100, 92 - 14 * len(alertas) + 4 * len(pontos_fortes)))
+    return {
+        "title": t,
+        "chars": n,
+        "score": score,
+        "alertas": alertas,
+        "pontos_fortes": pontos_fortes,
+    }
+
+
+def selecionar_melhor_packaging_longo(
+    opcoes: list[dict[str, Any]],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Seleciona a opção de (title × thumbnail) com maior score de packaging longo."""
+    if not opcoes:
+        raise ValueError("Lista de opções de packaging longo está vazia.")
+
+    melhor_opcao = opcoes[0]
+    melhor_aval = avaliar_packaging_longo(
+        melhor_opcao.get("title", ""),
+        melhor_opcao.get("linha_principal", ""),
+        melhor_opcao.get("linha_secundaria", ""),
+        melhor_opcao.get("selo_destaque", ""),
+    )
+    for op in opcoes[1:]:
+        aval = avaliar_packaging_longo(
+            op.get("title", ""),
+            op.get("linha_principal", ""),
+            op.get("linha_secundaria", ""),
+            op.get("selo_destaque", ""),
+        )
+        if aval["score"] > melhor_aval["score"]:
+            melhor_opcao = op
+            melhor_aval = aval
+    return melhor_opcao, melhor_aval
