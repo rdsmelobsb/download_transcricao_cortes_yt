@@ -155,7 +155,22 @@ def concatenar_videos(lista_videos: list[Path], video_final: Path) -> Path:
     return video_final
 
 
-def renderizar_video_longo(
+def medir_duracao_segundos(caminho: Path) -> float:
+    """Mede a duração exata de um arquivo de mídia em segundos via ffprobe."""
+    try:
+        out = subprocess.check_output(
+            [
+                "ffprobe", "-v", "error", "-show_entries", "format=duration",
+                "-of", "default=noprint_wrappers=1:nokey=1", str(caminho),
+            ],
+            text=True,
+        ).strip()
+        return float(out)
+    except Exception:
+        return 0.0
+
+
+def renderizar_video_longo_com_metadados(
     video_fonte: Path,
     inicio_seg: float,
     fim_seg: float,
@@ -165,25 +180,23 @@ def renderizar_video_longo(
     titulo_cartela_l2: str,
     incluir_gancho: bool = True,
     segundos_gancho: float = 12.0,
-) -> Path:
+) -> dict[str, Any]:
     """
-    Renderiza um vídeo longo completo de 8 a 15 minutos seguindo a estrutura jornalística:
-      1. Gancho de impacto (12s do momento mais forte)
-      2. Cartela informativa com narração neural de abertura
-      3. Vinheta oficial (se disponível)
-      4. Discurso / debate integral
+    Renderiza um vídeo longo completo de 8 a 15 minutos seguindo a estrutura jornalística
+    e retorna {'video_path': Path, 'offset_conteudo_seg': float, 'duracao_total_seg': float}.
     """
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     TEMP_DIR.mkdir(parents=True, exist_ok=True)
 
+    partes_abertura: list[Path] = []
     partes_para_concatenar: list[Path] = []
 
     # 1. Gancho inicial (se ativado)
     if incluir_gancho:
         gancho_path = TEMP_DIR / f"gancho_{nome_identificador}.mp4"
         print(f"🎬 [1/4] Extraindo gancho de impacto ({segundos_gancho}s)...")
-        # Pega os primeiros segundos do discurso como gancho
         cortar_trecho_video(video_fonte, inicio_seg, inicio_seg + segundos_gancho, gancho_path)
+        partes_abertura.append(gancho_path)
         partes_para_concatenar.append(gancho_path)
 
     # 2. Narração de abertura com cartela editorial
@@ -191,23 +204,22 @@ def renderizar_video_longo(
     audio_intro = TEMP_DIR / f"intro_{nome_identificador}.mp3"
     asyncio.run(sintetizar_audio(texto_narracao_intro, audio_intro))
 
-    # Obter duração do áudio gerado
-    cmd_probe = [
-        "ffprobe", "-v", "error", "-show_entries", "format=duration",
-        "-of", "default=noprint_wrappers=1:nokey=1", str(audio_intro)
-    ]
-    dur_audio_str = subprocess.check_output(cmd_probe, text=True).strip()
-    dur_audio = float(dur_audio_str) + 0.5
+    dur_audio = medir_duracao_segundos(audio_intro) + 0.5
 
     video_intro = TEMP_DIR / f"cartela_intro_{nome_identificador}.mp4"
     criar_cartela_abertura(audio_intro, titulo_cartela_l1, titulo_cartela_l2, video_intro, dur_audio)
+    partes_abertura.append(video_intro)
     partes_para_concatenar.append(video_intro)
 
     # 3. Vinheta de Abertura (se existir em assets/vinheta/abertura_16x9.mp4)
     vinheta_abertura = ASSETS_DIR / "abertura_16x9.mp4"
     if vinheta_abertura.exists():
         print("✨ Vinheta de abertura detectada! Normalizando e adicionando à montagem...")
-        partes_para_concatenar.append(normalizar_vinheta_16x9(vinheta_abertura))
+        vinheta_norm = normalizar_vinheta_16x9(vinheta_abertura)
+        partes_abertura.append(vinheta_norm)
+        partes_para_concatenar.append(vinheta_norm)
+
+    offset_conteudo_seg = round(sum(medir_duracao_segundos(p) for p in partes_abertura), 2)
 
     # 4. Bloco principal de conteúdo
     print(f"📹 [3/4] Extraindo bloco principal ({int((fim_seg - inicio_seg)/60)} minutos)...")
@@ -226,8 +238,39 @@ def renderizar_video_longo(
     print(f"🚀 [4/4] Renderizando vídeo longo final: {video_saida.name}...")
     concatenar_videos(partes_para_concatenar, video_saida)
 
+    duracao_total_seg = round(medir_duracao_segundos(video_saida), 2)
     print(f"✅ Vídeo longo concluído com sucesso: {video_saida}")
-    return video_saida
+    return {
+        "video_path": video_saida,
+        "offset_conteudo_seg": offset_conteudo_seg,
+        "duracao_total_seg": duracao_total_seg,
+    }
+
+
+def renderizar_video_longo(
+    video_fonte: Path,
+    inicio_seg: float,
+    fim_seg: float,
+    nome_identificador: str,
+    texto_narracao_intro: str,
+    titulo_cartela_l1: str,
+    titulo_cartela_l2: str,
+    incluir_gancho: bool = True,
+    segundos_gancho: float = 12.0,
+) -> Path:
+    """Wrapper retrocompatível que retorna apenas o Path do vídeo renderizado."""
+    res = renderizar_video_longo_com_metadados(
+        video_fonte=video_fonte,
+        inicio_seg=inicio_seg,
+        fim_seg=fim_seg,
+        nome_identificador=nome_identificador,
+        texto_narracao_intro=texto_narracao_intro,
+        titulo_cartela_l1=titulo_cartela_l1,
+        titulo_cartela_l2=titulo_cartela_l2,
+        incluir_gancho=incluir_gancho,
+        segundos_gancho=segundos_gancho,
+    )
+    return res["video_path"]
 
 
 if __name__ == "__main__":
