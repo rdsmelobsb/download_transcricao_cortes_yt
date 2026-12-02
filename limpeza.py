@@ -1,5 +1,6 @@
+from datetime import datetime
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import manifesto
 
@@ -16,6 +17,8 @@ VIDEO_EXTS: set[str] = {
 PREFIXOS_INTERNOS_TEMP: tuple[str, ...] = (
     "corte_", "gancho_", "conteudo_", "cartela_intro_", "norm_", "yt_upload_",
 )
+
+MAX_DIAS_AGUARDANDO_KWAI_PADRAO: int = 7
 
 
 def _remover_arquivo_seguro(caminho: Path, simular: bool) -> tuple[bool, int, Optional[str]]:
@@ -142,5 +145,106 @@ def limpar_videos_originais(
         else:
             resultado["erros"] += 1
             print(f"[limpeza] Aviso: falha ao remover {item.name}: {err}")
+
+    return resultado
+
+
+def corte_elegivel_remocao(
+    tarefa: dict[str, Any],
+    agora: Optional[datetime] = None,
+    max_dias_aguardando_kwai: int = MAX_DIAS_AGUARDANDO_KWAI_PADRAO,
+) -> tuple[bool, str]:
+    """Verifica se um corte em cortes_prontos/ pode ser removido com base no status e TTL."""
+    status = tarefa.get("status")
+    eh_longo = tarefa.get("tipo") == "longo"
+
+    if status in (manifesto.STATUS_EXPIRADO, manifesto.STATUS_DESCARTADO):
+        return True, str(status)
+
+    if eh_longo and status == manifesto.STATUS_PUBLICADO:
+        return True, "longo_publicado_youtube"
+
+    if not eh_longo and status == manifesto.STATUS_PUBLICADO:
+        if bool(tarefa.get("publicado_kwai", False)):
+            return True, "publicado_youtube_e_kwai"
+        if max_dias_aguardando_kwai > 0:
+            agora_dt = agora or datetime.now()
+            data_ref = tarefa.get("publicado_em") or tarefa.get("criado_em")
+            if data_ref:
+                try:
+                    dt = datetime.fromisoformat(str(data_ref))
+                    if (agora_dt - dt).total_seconds() / 86400.0 > max_dias_aguardando_kwai:
+                        return True, "expirado_fila_kwai"
+                except (TypeError, ValueError):
+                    pass
+
+    return False, "ativo"
+
+
+def limpar_cortes_prontos(
+    tarefas: list[dict[str, Any]],
+    output_dir: Path = OUTPUT_DIR,
+    base_dir: Path = BASE_DIR,
+    simular: bool = False,
+    max_dias_aguardando_kwai: int = MAX_DIAS_AGUARDANDO_KWAI_PADRAO,
+    agora: Optional[datetime] = None,
+    atualizar_manifesto_fn: Optional[Callable[[dict[str, dict[str, Any]]], int]] = None,
+) -> dict[str, Any]:
+    """Remove mídias e thumbnails de cortes publicados, expirados ou descartados em cortes_prontos/."""
+    resultado: dict[str, Any] = {
+        "removidos": 0,
+        "bytes_liberados": 0,
+        "erros": 0,
+        "arquivos": [],
+    }
+    updates: dict[str, dict[str, Any]] = {}
+
+    for tarefa in tarefas:
+        elegivel, motivo = corte_elegivel_remocao(
+            tarefa,
+            agora=agora,
+            max_dias_aguardando_kwai=max_dias_aguardando_kwai,
+        )
+        if not elegivel:
+            continue
+
+        caminhos: list[Path] = []
+        midia = _localizar_midia_tarefa(tarefa, base_dir=base_dir, output_dir=output_dir)
+        if midia is not None and midia.exists():
+            caminhos.append(midia)
+
+        thumb_rel = tarefa.get("thumbnail_path")
+        if thumb_rel:
+            thumb_path = Path(thumb_rel)
+            if not thumb_path.is_absolute():
+                thumb_path = base_dir / thumb_path
+            if thumb_path.exists():
+                caminhos.append(thumb_path)
+
+        if not caminhos:
+            continue
+
+        teve_erro = False
+        for caminho in caminhos:
+            ok, bytes_lib, err = _remover_arquivo_seguro(caminho, simular=simular)
+            if ok:
+                resultado["removidos"] += 1
+                resultado["bytes_liberados"] += bytes_lib
+                resultado["arquivos"].append(str(caminho))
+            else:
+                teve_erro = True
+                resultado["erros"] += 1
+                print(f"[limpeza] Aviso: falha ao remover {caminho.name}: {err}")
+
+        tid = tarefa.get("id")
+        if not simular and not teve_erro and tid:
+            updates[str(tid)] = {
+                "arquivo_removido_em": manifesto.agora_iso(),
+                "motivo_remocao": motivo,
+            }
+
+    if updates:
+        fn = atualizar_manifesto_fn or manifesto.atualizar_campos
+        fn(updates)
 
     return resultado
