@@ -354,15 +354,15 @@ def executar_limpeza(
     tarefas: Optional[list[dict[str, Any]]] = None
 
     if executar_todas or somente_originais:
-        tarefas = manifesto.carregar_tarefas()
+        tarefas = manifesto.carregar()
         resultados["originais"] = limpar_videos_originais(tarefas, simular=simular)
 
     if executar_todas or somente_cortes:
         if tarefas is None:
-            tarefas = manifesto.carregar_tarefas()
+            tarefas = manifesto.carregar()
         resultados["cortes"] = limpar_cortes_prontos(
             tarefas,
-            max_dias_kwai=max_dias_kwai,
+            max_dias_aguardando_kwai=max_dias_kwai,
             simular=simular,
         )
 

@@ -8,6 +8,7 @@ Orquestra de ponta a ponta todas as etapas de produção e publicação no YouTu
   4. Curadoria IA + Validação de Packaging CTR (analisar_srt.py --novos)
   5. Renderização vertical 9:16 via FFmpeg (cortes.py --modo 5)
   6. Publicação e agendamento sem colisões (publicar_youtube.py --todos)
+  7. Limpeza automática de disco (limpeza.py --ignorar-lock)
 
 Projetado para rodar diariamente às 08:00 e 17:00 via Agendador de Tarefas do Windows,
 com lockfile anti-sobreposição e logs persistentes em logs/pipeline_youtube_YYYYMMDD.log.
@@ -115,31 +116,31 @@ def main() -> None:
     try:
         if not args.sem_metricas:
             _executar_etapa(
-                "1/6 Auditoria de Métricas e Retroalimentação (YouTube)",
+                "1/7 Auditoria de Métricas e Retroalimentação (YouTube)",
                 [py, "avaliar_metricas.py", "--silencioso"],
                 log_file,
             )
 
         _executar_etapa(
-            "2/6 Monitoramento e Download de Novos Vídeos",
+            "2/7 Monitoramento e Download de Novos Vídeos",
             [py, "download.py", "--monitor"],
             log_file,
         )
 
         _executar_etapa(
-            "3/6 Transcrição Automática em Lote (Whisper)",
+            "3/7 Transcrição Automática em Lote (Whisper)",
             [py, "gerador_srt.py", args.modelo_whisper],
             log_file,
         )
 
         _executar_etapa(
-            "4/6 Curadoria IA + Validação Packaging CTR (Gemini)",
+            "4/7 Curadoria IA + Validação Packaging CTR (Gemini)",
             [py, "analisar_srt.py", "--novos"],
             log_file,
         )
 
         _executar_etapa(
-            f"5/6 Renderização Vertical FFmpeg (Modo {args.modo})",
+            f"5/7 Renderização Vertical FFmpeg (Modo {args.modo})",
             [py, "cortes.py", "--modo", str(args.modo)],
             log_file,
         )
@@ -148,7 +149,7 @@ def main() -> None:
         if args.simular:
             cmd_longo.append("--simular")
         _executar_etapa(
-            "5.5/6 Curadoria e Renderização de Vídeo Longo 16:9",
+            "5.5/7 Curadoria e Renderização de Vídeo Longo 16:9",
             cmd_longo,
             log_file,
         )
@@ -163,8 +164,17 @@ def main() -> None:
             cmd_pub.append("--simular")
 
         _executar_etapa(
-            f"6/6 Publicação e Agendamento Anti-Canibalização (YouTube, máx {args.limite})",
+            f"6/7 Publicação e Agendamento Anti-Canibalização (YouTube, máx {args.limite})",
             cmd_pub,
+            log_file,
+        )
+
+        cmd_limp = [py, "limpeza.py", "--ignorar-lock"]
+        if args.simular:
+            cmd_limp.append("--simular")
+        _executar_etapa(
+            "7/7 Limpeza de Disco (originais processados, cortes finalizados e temporários)",
+            cmd_limp,
             log_file,
         )
     finally:

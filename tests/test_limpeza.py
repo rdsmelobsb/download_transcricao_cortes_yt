@@ -641,3 +641,56 @@ class TestHigieneTemporariosNaOrigem(unittest.TestCase):
 
             self.assertFalse((temp_dir / "norm_yt_t_selo_1.mp4").exists())
             self.assertFalse((temp_dir / "concat_yt_t_selo_1.txt").exists())
+
+
+class TestIntegracaoPipelines(unittest.TestCase):
+    def test_pipeline_youtube_executa_limpeza_como_ultima_etapa_com_e_sem_simular(self):
+        import pipeline_youtube
+
+        for simular in (False, True):
+            comandos = []
+
+            def fake_exec(nome, cmd, log_file, obrigatoria=False):
+                comandos.append((nome, cmd))
+                return True
+
+            argv = ["pipeline_youtube.py", "--sem-metricas"] + (["--simular"] if simular else [])
+            with (
+                tempfile.TemporaryDirectory() as tmp,
+                patch.object(pipeline_youtube, "LOGS_DIR", Path(tmp) / "logs"),
+                patch.object(pipeline_youtube, "LOCK_FILE", Path(tmp) / ".yt.lock"),
+                patch.object(pipeline_youtube, "_executar_etapa", side_effect=fake_exec),
+                patch.object(sys, "argv", argv),
+            ):
+                pipeline_youtube.main()
+
+            ultimo_nome, ultimo_cmd = comandos[-1]
+            self.assertIn("7/7", ultimo_nome)
+            self.assertEqual(ultimo_cmd[1:3], ["limpeza.py", "--ignorar-lock"])
+            if simular:
+                self.assertIn("--simular", ultimo_cmd)
+            else:
+                self.assertNotIn("--simular", ultimo_cmd)
+
+    def test_pipeline_kwai_executa_limpeza_somente_cortes_como_ultima_etapa(self):
+        import pipeline_kwai
+
+        comandos = []
+
+        def fake_exec(nome, cmd, log_file):
+            comandos.append((nome, cmd))
+            return True
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(pipeline_kwai, "LOGS_DIR", Path(tmp) / "logs"),
+            patch.object(pipeline_kwai, "LOCK_FILE", Path(tmp) / ".kwai.lock"),
+            patch.object(pipeline_kwai, "YOUTUBE_LOCK_FILE", Path(tmp) / ".yt.lock"),
+            patch.object(pipeline_kwai, "_executar_etapa", side_effect=fake_exec),
+            patch.object(sys, "argv", ["pipeline_kwai.py", "--sem-metricas"]),
+        ):
+            pipeline_kwai.main()
+
+        ultimo_nome, ultimo_cmd = comandos[-1]
+        self.assertIn("3/3", ultimo_nome)
+        self.assertEqual(ultimo_cmd[1:], ["limpeza.py", "--somente-cortes"])

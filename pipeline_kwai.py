@@ -6,6 +6,7 @@ Orquestra as etapas do Kwai (conectando automaticamente no celular USB ou BlueSt
      com envio determinístico via ACTION_SEND + espaçamento anti-bot
   2. Coleta de métricas reais do perfil no Kwai (avaliar_metricas_kwai.py --limite 20)
      para retroalimentar a curadoria IA (prompts/padroes_vencedores_kwai.json)
+  3. Limpeza segura de cortes já publicados em YouTube + Kwai (limpeza.py --somente-cortes)
 
 Projetado para rodar diariamente às 09:00 e 18:00 via Agendador de Tarefas do Windows,
 com lockfile anti-sobreposição e logs persistentes em logs/pipeline_kwai_YYYYMMDD.log.
@@ -126,7 +127,7 @@ def main() -> None:
             cmd_pub.extend(["--serial", args.serial])
 
         _executar_etapa(
-            f"1/2 Publicação Automática no Kwai (TOP {args.top})",
+            f"1/3 Publicação Automática no Kwai (TOP {args.top})",
             cmd_pub,
             log_file,
         )
@@ -137,10 +138,16 @@ def main() -> None:
                 cmd_met.extend(["--serial", args.serial])
 
             _executar_etapa(
-                f"2/2 Auditoria de Métricas e Retroalimentação (Kwai, últimos {args.limite_metricas})",
+                f"2/3 Auditoria de Métricas e Retroalimentação (Kwai, últimos {args.limite_metricas})",
                 cmd_met,
                 log_file,
             )
+
+        _executar_etapa(
+            "3/3 Limpeza de Cortes Publicados (YouTube + Kwai)",
+            [py, "limpeza.py", "--somente-cortes"],
+            log_file,
+        )
     finally:
         _liberar_lock()
         rodape = (
