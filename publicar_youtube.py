@@ -38,7 +38,7 @@ OUTPUT_DIR = BASE_DIR / "cortes_prontos"
 CLIENT_SECRETS_FILE = BASE_DIR / "client_secrets.json"
 TOKEN_FILE = BASE_DIR / "token.json"
 
-SCOPES = ["https://www.googleapis.com/auth/youtube.upload"]
+SCOPES = ["https://www.googleapis.com/auth/youtube.force-ssl"]
 API_SERVICE_NAME = "youtube"
 API_VERSION = "v3"
 
@@ -203,28 +203,31 @@ def _anexar_selo_youtube_short(caminho_video: Path, id_tarefa: str) -> tuple[Pat
         ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 
     short_norm = temp_dir / f"norm_yt_{id_tarefa}.mp4"
-    subprocess.run([
-        "ffmpeg", "-y", "-i", str(caminho_video),
-        "-vf", "scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black,fps=30",
-        "-c:v", "libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
-        str(short_norm),
-    ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-
     lista_txt = temp_dir / f"concat_yt_{id_tarefa}.txt"
-    lista_txt.write_text(
-        f"file '{short_norm.resolve().as_posix()}'\nfile '{selo_norm.resolve().as_posix()}'\n",
-        encoding="utf-8",
-    )
     saida_yt = temp_dir / f"yt_upload_{id_tarefa}.mp4"
-    subprocess.run([
-        "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(lista_txt),
-        "-c", "copy", "-movflags", "+faststart", str(saida_yt),
-    ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    try:
+        subprocess.run([
+            "ffmpeg", "-y", "-i", str(caminho_video),
+            "-vf", "scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black,fps=30",
+            "-c:v", "libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+            str(short_norm),
+        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 
-    for tmp in (short_norm, lista_txt):
-        if tmp.exists():
-            tmp.unlink()
+        lista_txt.write_text(
+            f"file '{short_norm.resolve().as_posix()}'\nfile '{selo_norm.resolve().as_posix()}'\n",
+            encoding="utf-8",
+        )
+        subprocess.run([
+            "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(lista_txt),
+            "-c", "copy", "-movflags", "+faststart", str(saida_yt),
+        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    finally:
+        for tmp in (short_norm, lista_txt):
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     return saida_yt, True
 
@@ -290,32 +293,34 @@ def fazer_upload_corte(
     print(f"📤 Fazendo upload de '{caminho_upload.name}'...")
     print(f"📌 Título: {titulo_final}")
 
-    media = MediaFileUpload(
-        str(caminho_upload),
-        mimetype="video/mp4",
-        resumable=True,
-        chunksize=1024 * 1024 * 4,  # Chunks de 4MB
-    )
+    try:
+        media = MediaFileUpload(
+            str(caminho_upload),
+            mimetype="video/mp4",
+            resumable=True,
+            chunksize=1024 * 1024 * 4,  # Chunks de 4MB
+        )
 
-    request = youtube.videos().insert(
-        part="snippet,status",
-        body=body,
-        media_body=media,
-    )
+        request = youtube.videos().insert(
+            part="snippet,status",
+            body=body,
+            media_body=media,
+        )
 
-    response = None
-    while response is None:
-        status, response = request.next_chunk()
-        if status:
-            progresso = int(status.progress() * 100)
-            print(f"   Progresso do envio: {progresso}%", end="\r")
+        response = None
+        while response is None:
+            status, response = request.next_chunk()
+            if status:
+                progresso = int(status.progress() * 100)
+                print(f"   Progresso do envio: {progresso}%", end="\r")
+    finally:
+        if eh_temp_yt:
+            try:
+                caminho_upload.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     video_id = response.get("id")
-    if eh_temp_yt and caminho_upload.exists():
-        try:
-            caminho_upload.unlink()
-        except OSError:
-            pass
     print("\n✅ Upload concluído com sucesso!")
     print(f"🔗 Link: {construir_url_youtube(video_id, eh_longo)}")
 

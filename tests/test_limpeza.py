@@ -471,3 +471,173 @@ class TestGeradorSrtResiliencia(unittest.TestCase):
 
             pendentes = gerador_srt.encontrar_videos_pendentes(base)
             self.assertEqual(pendentes, [valido])
+
+
+class TestHigieneTemporariosNaOrigem(unittest.TestCase):
+    def test_render_longo_remove_intermediarios_no_sucesso_e_no_erro_preservando_norm(self):
+        import render_longo
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            temp_dir = base / "temp"
+            out_dir = base / "out"
+            assets_dir = base / "assets"
+            temp_dir.mkdir()
+            out_dir.mkdir()
+            assets_dir.mkdir()
+
+            video_orig = temp_dir / "orig.mp4"
+            video_orig.write_bytes(b"orig")
+            (assets_dir / "abertura_16x9.mp4").write_bytes(b"abertura")
+            vinheta_norm = temp_dir / "norm_abertura_16x9.mp4"
+            vinheta_norm.write_bytes(b"norm")
+
+            def fake_cortar(src, ini, fim, dst):
+                Path(dst).write_bytes(b"cut")
+
+            async def fake_tts(texto, dst):
+                Path(dst).write_bytes(b"mp3")
+
+            def fake_intro(audio, l1, l2, dst, dur):
+                Path(dst).write_bytes(b"intro")
+
+            def fake_concat(lista, dst):
+                Path(dst).write_bytes(b"final")
+                return Path(dst)
+
+            with (
+                patch.object(render_longo, "TEMP_DIR", temp_dir),
+                patch.object(render_longo, "OUTPUT_DIR", out_dir),
+                patch.object(render_longo, "ASSETS_DIR", assets_dir),
+                patch.object(render_longo, "cortar_trecho_video", side_effect=fake_cortar),
+                patch.object(render_longo, "sintetizar_audio", side_effect=fake_tts),
+                patch.object(render_longo, "medir_duracao_segundos", return_value=5.0),
+                patch.object(render_longo, "criar_cartela_abertura", side_effect=fake_intro),
+                patch.object(render_longo, "normalizar_vinheta_16x9", return_value=vinheta_norm),
+                patch.object(render_longo, "concatenar_videos", side_effect=fake_concat),
+            ):
+                res = render_longo.renderizar_video_longo_com_metadados(
+                    video_orig, 10.0, 70.0, "t_longo_1", "Texto", "L1", "L2"
+                )
+                self.assertTrue(res["video_path"].exists())
+                self.assertTrue(vinheta_norm.exists())
+                for nome in (
+                    "gancho_t_longo_1.mp4",
+                    "intro_t_longo_1.mp3",
+                    "cartela_intro_t_longo_1.mp4",
+                    "conteudo_t_longo_1.mp4",
+                ):
+                    self.assertFalse((temp_dir / nome).exists(), f"Deveria remover {nome} no sucesso")
+
+            with (
+                patch.object(render_longo, "TEMP_DIR", temp_dir),
+                patch.object(render_longo, "OUTPUT_DIR", out_dir),
+                patch.object(render_longo, "ASSETS_DIR", assets_dir),
+                patch.object(render_longo, "cortar_trecho_video", side_effect=fake_cortar),
+                patch.object(render_longo, "sintetizar_audio", side_effect=fake_tts),
+                patch.object(render_longo, "medir_duracao_segundos", return_value=5.0),
+                patch.object(render_longo, "criar_cartela_abertura", side_effect=fake_intro),
+                patch.object(render_longo, "normalizar_vinheta_16x9", return_value=vinheta_norm),
+                patch.object(render_longo, "concatenar_videos", side_effect=RuntimeError("boom")),
+            ):
+                with self.assertRaises(RuntimeError):
+                    render_longo.renderizar_video_longo_com_metadados(
+                        video_orig, 10.0, 70.0, "t_longo_1", "Texto", "L1", "L2"
+                    )
+                self.assertTrue(vinheta_norm.exists())
+                for nome in (
+                    "gancho_t_longo_1.mp4",
+                    "intro_t_longo_1.mp3",
+                    "cartela_intro_t_longo_1.mp4",
+                    "conteudo_t_longo_1.mp4",
+                ):
+                    self.assertFalse((temp_dir / nome).exists(), f"Deveria remover {nome} no erro")
+
+    def test_concatenar_videos_remove_lista_txt_mesmo_com_erro_ffmpeg(self):
+        import render_longo
+
+        with tempfile.TemporaryDirectory() as tmp:
+            temp_dir = Path(tmp)
+            p1 = temp_dir / "p1.mp4"
+            p2 = temp_dir / "p2.mp4"
+            p1.write_bytes(b"1")
+            p2.write_bytes(b"2")
+            saida = temp_dir / "out.mp4"
+
+            with (
+                patch.object(render_longo, "TEMP_DIR", temp_dir),
+                patch.object(render_longo.subprocess, "run", side_effect=RuntimeError("ffmpeg fail")),
+            ):
+                with self.assertRaises(RuntimeError):
+                    render_longo.concatenar_videos([p1, p2], saida)
+
+            self.assertFalse((temp_dir / "lista_concat_longo.txt").exists())
+
+    def test_publicar_youtube_remove_yt_upload_mesmo_quando_upload_falha(self):
+        import publicar_youtube
+
+        with tempfile.TemporaryDirectory() as tmp:
+            temp_dir = Path(tmp)
+            video = temp_dir / "short.mp4"
+            video.write_bytes(b"short")
+            yt_temp = temp_dir / "yt_upload_t_up_1.mp4"
+
+            def fake_selo(src, id_tarefa):
+                yt_temp.write_bytes(b"yt")
+                return yt_temp, True
+
+            mock_request = MagicMock()
+            mock_request.next_chunk.side_effect = RuntimeError("upload error")
+            mock_youtube = MagicMock()
+            mock_youtube.videos.return_value.insert.return_value = mock_request
+
+            tarefa = {
+                "id": "t_up_1",
+                "tipo": "short",
+                "titulo_youtube": "Titulo",
+                "descricao_youtube": "Desc",
+                "tags": ["tag1"],
+            }
+
+            with (
+                patch.object(publicar_youtube, "localizar_arquivo_video", return_value=video),
+                patch.object(publicar_youtube, "_anexar_selo_youtube_short", side_effect=fake_selo),
+                patch.object(publicar_youtube, "MediaFileUpload", return_value=MagicMock()),
+            ):
+                with self.assertRaises(RuntimeError):
+                    publicar_youtube.fazer_upload_corte(mock_youtube, tarefa)
+
+            self.assertFalse(yt_temp.exists())
+
+    def test_anexar_selo_youtube_remove_norm_yt_e_concat_txt_se_ffmpeg_falhar(self):
+        import publicar_youtube
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            temp_dir = base / "temp"
+            selo_dir = base / "assets" / "vinheta"
+            temp_dir.mkdir(parents=True)
+            selo_dir.mkdir(parents=True)
+            (selo_dir / "selo_9x16.mp4").write_bytes(b"selo")
+            (temp_dir / "norm_selo_9x16.mp4").write_bytes(b"norm_selo")
+            short = temp_dir / "corte.mp4"
+            short.write_bytes(b"corte")
+
+            chamadas = {"n": 0}
+
+            def fake_run(cmd, **kw):
+                chamadas["n"] += 1
+                if chamadas["n"] == 1:
+                    (temp_dir / "norm_yt_t_selo_1.mp4").write_bytes(b"norm_yt")
+                    return MagicMock()
+                raise RuntimeError("ffmpeg concat fail")
+
+            with (
+                patch.object(publicar_youtube, "BASE_DIR", base),
+                patch.object(publicar_youtube.subprocess, "run", side_effect=fake_run),
+            ):
+                with self.assertRaises(RuntimeError):
+                    publicar_youtube._anexar_selo_youtube_short(short, "t_selo_1")
+
+            self.assertFalse((temp_dir / "norm_yt_t_selo_1.mp4").exists())
+            self.assertFalse((temp_dir / "concat_yt_t_selo_1.txt").exists())

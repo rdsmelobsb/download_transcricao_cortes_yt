@@ -136,22 +136,26 @@ def normalizar_vinheta_16x9(vinheta_origem: Path) -> Path:
 def concatenar_videos(lista_videos: list[Path], video_final: Path) -> Path:
     """Concatena uma lista de arquivos de vídeo em um arquivo final unificado."""
     txt_concat = TEMP_DIR / "lista_concat_longo.txt"
-    with open(txt_concat, "w", encoding="utf-8") as f:
-        for v in lista_videos:
-            f.write(f"file '{v.resolve().as_posix()}'\n")
+    try:
+        with open(txt_concat, "w", encoding="utf-8") as f:
+            for v in lista_videos:
+                f.write(f"file '{v.resolve().as_posix()}'\n")
 
-    cmd = [
-        "ffmpeg", "-y",
-        "-f", "concat", "-safe", "0",
-        "-i", str(txt_concat),
-        "-c:v", "libx264", "-preset", "fast", "-crf", "20",
-        "-c:a", "aac", "-b:a", "192k",
-        "-movflags", "+faststart",
-        str(video_final),
-    ]
-    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-    if txt_concat.exists():
-        txt_concat.unlink()
+        cmd = [
+            "ffmpeg", "-y",
+            "-f", "concat", "-safe", "0",
+            "-i", str(txt_concat),
+            "-c:v", "libx264", "-preset", "fast", "-crf", "20",
+            "-c:a", "aac", "-b:a", "192k",
+            "-movflags", "+faststart",
+            str(video_final),
+        ]
+        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    finally:
+        try:
+            txt_concat.unlink(missing_ok=True)
+        except OSError:
+            pass
     return video_final
 
 
@@ -190,61 +194,73 @@ def renderizar_video_longo_com_metadados(
 
     partes_abertura: list[Path] = []
     partes_para_concatenar: list[Path] = []
+    temporarios_execucao: list[Path] = []
 
-    # 1. Gancho inicial (se ativado)
-    if incluir_gancho:
-        gancho_path = TEMP_DIR / f"gancho_{nome_identificador}.mp4"
-        print(f"🎬 [1/4] Extraindo gancho de impacto ({segundos_gancho}s)...")
-        cortar_trecho_video(video_fonte, inicio_seg, inicio_seg + segundos_gancho, gancho_path)
-        partes_abertura.append(gancho_path)
-        partes_para_concatenar.append(gancho_path)
+    try:
+        # 1. Gancho inicial (se ativado)
+        if incluir_gancho:
+            gancho_path = TEMP_DIR / f"gancho_{nome_identificador}.mp4"
+            temporarios_execucao.append(gancho_path)
+            print(f"🎬 [1/4] Extraindo gancho de impacto ({segundos_gancho}s)...")
+            cortar_trecho_video(video_fonte, inicio_seg, inicio_seg + segundos_gancho, gancho_path)
+            partes_abertura.append(gancho_path)
+            partes_para_concatenar.append(gancho_path)
 
-    # 2. Narração de abertura com cartela editorial
-    print("🎙️ [2/4] Sintetizando narração neural e cartela...")
-    audio_intro = TEMP_DIR / f"intro_{nome_identificador}.mp3"
-    asyncio.run(sintetizar_audio(texto_narracao_intro, audio_intro))
+        # 2. Narração de abertura com cartela editorial
+        print("🎙️ [2/4] Sintetizando narração neural e cartela...")
+        audio_intro = TEMP_DIR / f"intro_{nome_identificador}.mp3"
+        temporarios_execucao.append(audio_intro)
+        asyncio.run(sintetizar_audio(texto_narracao_intro, audio_intro))
 
-    dur_audio = medir_duracao_segundos(audio_intro) + 0.5
+        dur_audio = medir_duracao_segundos(audio_intro) + 0.5
 
-    video_intro = TEMP_DIR / f"cartela_intro_{nome_identificador}.mp4"
-    criar_cartela_abertura(audio_intro, titulo_cartela_l1, titulo_cartela_l2, video_intro, dur_audio)
-    partes_abertura.append(video_intro)
-    partes_para_concatenar.append(video_intro)
+        video_intro = TEMP_DIR / f"cartela_intro_{nome_identificador}.mp4"
+        temporarios_execucao.append(video_intro)
+        criar_cartela_abertura(audio_intro, titulo_cartela_l1, titulo_cartela_l2, video_intro, dur_audio)
+        partes_abertura.append(video_intro)
+        partes_para_concatenar.append(video_intro)
 
-    # 3. Vinheta de Abertura (se existir em assets/vinheta/abertura_16x9.mp4)
-    vinheta_abertura = ASSETS_DIR / "abertura_16x9.mp4"
-    if vinheta_abertura.exists():
-        print("✨ Vinheta de abertura detectada! Normalizando e adicionando à montagem...")
-        vinheta_norm = normalizar_vinheta_16x9(vinheta_abertura)
-        partes_abertura.append(vinheta_norm)
-        partes_para_concatenar.append(vinheta_norm)
+        # 3. Vinheta de Abertura (se existir em assets/vinheta/abertura_16x9.mp4)
+        vinheta_abertura = ASSETS_DIR / "abertura_16x9.mp4"
+        if vinheta_abertura.exists():
+            print("✨ Vinheta de abertura detectada! Normalizando e adicionando à montagem...")
+            vinheta_norm = normalizar_vinheta_16x9(vinheta_abertura)
+            partes_abertura.append(vinheta_norm)
+            partes_para_concatenar.append(vinheta_norm)
 
-    offset_conteudo_seg = round(sum(medir_duracao_segundos(p) for p in partes_abertura), 2)
+        offset_conteudo_seg = round(sum(medir_duracao_segundos(p) for p in partes_abertura), 2)
 
-    # 4. Bloco principal de conteúdo
-    print(f"📹 [3/4] Extraindo bloco principal ({int((fim_seg - inicio_seg)/60)} minutos)...")
-    bloco_principal = TEMP_DIR / f"conteudo_{nome_identificador}.mp4"
-    cortar_trecho_video(video_fonte, inicio_seg, fim_seg, bloco_principal)
-    partes_para_concatenar.append(bloco_principal)
+        # 4. Bloco principal de conteúdo
+        print(f"📹 [3/4] Extraindo bloco principal ({int((fim_seg - inicio_seg)/60)} minutos)...")
+        bloco_principal = TEMP_DIR / f"conteudo_{nome_identificador}.mp4"
+        temporarios_execucao.append(bloco_principal)
+        cortar_trecho_video(video_fonte, inicio_seg, fim_seg, bloco_principal)
+        partes_para_concatenar.append(bloco_principal)
 
-    # 5. Vinheta de Encerramento (se existir)
-    vinheta_encerramento = ASSETS_DIR / "encerramento_16x9.mp4"
-    if vinheta_encerramento.exists():
-        print("✨ Vinheta de encerramento detectada! Normalizando e adicionando à montagem...")
-        partes_para_concatenar.append(normalizar_vinheta_16x9(vinheta_encerramento))
+        # 5. Vinheta de Encerramento (se existir)
+        vinheta_encerramento = ASSETS_DIR / "encerramento_16x9.mp4"
+        if vinheta_encerramento.exists():
+            print("✨ Vinheta de encerramento detectada! Normalizando e adicionando à montagem...")
+            partes_para_concatenar.append(normalizar_vinheta_16x9(vinheta_encerramento))
 
-    # Concatenação final
-    video_saida = OUTPUT_DIR / f"longo_{nome_identificador}.mp4"
-    print(f"🚀 [4/4] Renderizando vídeo longo final: {video_saida.name}...")
-    concatenar_videos(partes_para_concatenar, video_saida)
+        # Concatenação final
+        video_saida = OUTPUT_DIR / f"longo_{nome_identificador}.mp4"
+        print(f"🚀 [4/4] Renderizando vídeo longo final: {video_saida.name}...")
+        concatenar_videos(partes_para_concatenar, video_saida)
 
-    duracao_total_seg = round(medir_duracao_segundos(video_saida), 2)
-    print(f"✅ Vídeo longo concluído com sucesso: {video_saida}")
-    return {
-        "video_path": video_saida,
-        "offset_conteudo_seg": offset_conteudo_seg,
-        "duracao_total_seg": duracao_total_seg,
-    }
+        duracao_total_seg = round(medir_duracao_segundos(video_saida), 2)
+        print(f"✅ Vídeo longo concluído com sucesso: {video_saida}")
+        return {
+            "video_path": video_saida,
+            "offset_conteudo_seg": offset_conteudo_seg,
+            "duracao_total_seg": duracao_total_seg,
+        }
+    finally:
+        for tmp in temporarios_execucao:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def renderizar_video_longo(
