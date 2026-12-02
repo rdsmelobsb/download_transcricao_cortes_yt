@@ -1,11 +1,15 @@
 import os
+import sys
 import tempfile
 import time
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
+sys.modules.setdefault("whisper", MagicMock())
+
+import gerador_srt
 import limpeza
 import manifesto
 
@@ -435,3 +439,35 @@ class TestLimpezaTemporariosECli(unittest.TestCase):
                 max_dias_kwai=7,
                 ignorar_lock=False,
             )
+
+
+class TestGeradorSrtResiliencia(unittest.TestCase):
+    def test_encontrar_videos_pendentes_retorna_vazio_sem_erro_quando_temp_esta_sem_videos(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            temp_dir = base / "temp"
+            temp_dir.mkdir()
+            (temp_dir / "20261201_abc_debate.srt").write_text("1\n00:00:00,000 --> 00:00:02,000\nOi\n", encoding="utf-8")
+
+            pendentes = gerador_srt.encontrar_videos_pendentes(base)
+            self.assertEqual(pendentes, [])
+
+    def test_encontrar_videos_pendentes_ignora_prefixos_internos(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            temp_dir = base / "temp"
+            temp_dir.mkdir()
+            for nome in (
+                "corte_1.mp4",
+                "gancho_1.mp4",
+                "conteudo_1.mp4",
+                "cartela_intro_1.mp4",
+                "norm_1.mp4",
+                "yt_upload_1.mp4",
+            ):
+                (temp_dir / nome).write_bytes(b"0" * 10)
+            valido = temp_dir / "20261202_xyz_valido.mp4"
+            valido.write_bytes(b"0" * 10)
+
+            pendentes = gerador_srt.encontrar_videos_pendentes(base)
+            self.assertEqual(pendentes, [valido])

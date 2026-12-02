@@ -8,6 +8,15 @@ import whisper
 VIDEO_EXTS = {".mp4", ".mkv", ".avi", ".mov", ".webm",
               ".flv", ".wmv", ".m4v", ".mpg", ".mpeg", ".ts"}
 
+PREFIXOS_IGNORADOS: tuple[str, ...] = (
+    "corte_",
+    "gancho_",
+    "conteudo_",
+    "cartela_intro_",
+    "norm_",
+    "yt_upload_",
+)
+
 # Modelos conhecidos do Whisper (permite rodar: python gerador_srt.py small)
 MODELOS_WHISPER = {
     "tiny", "base", "small", "medium",
@@ -47,7 +56,7 @@ def encontrar_videos_pendentes(pasta_script: Path) -> list[Path]:
                 p for p in pasta.iterdir()
                 if p.is_file()
                 and p.suffix.lower() in VIDEO_EXTS
-                and not p.name.lower().startswith("corte_")
+                and not p.name.lower().startswith(PREFIXOS_IGNORADOS)
             ),
             key=lambda p: p.stat().st_mtime,
             reverse=True,
@@ -56,13 +65,6 @@ def encontrar_videos_pendentes(pasta_script: Path) -> list[Path]:
             todos_videos.append(v)
             if not v.with_suffix(".srt").exists():
                 pendentes.append(v)
-
-    if not todos_videos:
-        locais = ", ".join(str(p) for p in pastas_busca)
-        raise FileNotFoundError(
-            f"Nenhum arquivo de vídeo encontrado em: {locais}\n"
-            f"Extensões aceitas: {', '.join(sorted(VIDEO_EXTS))}"
-        )
 
     return pendentes
 
@@ -154,7 +156,7 @@ def main() -> None:
             sys.exit(1)
 
         if not videos_para_processar:
-            print("✅ Todos os vídeos encontrados em 'temp/' (e na pasta raiz) já possuem arquivo .srt!")
+            print("✅ Nenhum vídeo pendente de transcrição em 'temp/'.")
             sys.exit(0)
 
         print(f"🔎 Encontrados {len(videos_para_processar)} vídeo(s) sem legenda (.srt):")
