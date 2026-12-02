@@ -1,3 +1,5 @@
+import argparse
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -19,6 +21,26 @@ PREFIXOS_INTERNOS_TEMP: tuple[str, ...] = (
 )
 
 MAX_DIAS_AGUARDANDO_KWAI_PADRAO: int = 7
+
+YOUTUBE_LOCK_FILE = TEMP_DIR / ".pipeline_youtube.lock"
+
+CACHES_PRESERVADOS_TEMP: set[str] = {
+    "norm_abertura_16x9.mp4",
+    "norm_encerramento_16x9.mp4",
+    "norm_selo_9x16.mp4",
+}
+
+PADROES_TEMPORARIOS_TEMP: tuple[str, ...] = (
+    "gancho_*.mp4",
+    "conteudo_*.mp4",
+    "cartela_intro_*.mp4",
+    "intro_*.mp3",
+    "frame_cartela_intro_*.png",
+    "lista_concat_longo.txt",
+    "yt_upload_*.mp4",
+    "norm_yt_*.mp4",
+    "concat_yt_*.txt",
+)
 
 
 def _remover_arquivo_seguro(caminho: Path, simular: bool) -> tuple[bool, int, Optional[str]]:
@@ -248,3 +270,144 @@ def limpar_cortes_prontos(
         fn(updates)
 
     return resultado
+
+
+def pipeline_youtube_ativo(
+    lock_file: Path = YOUTUBE_LOCK_FILE,
+    max_idade_seg: int = 3 * 3600,
+    agora_ts: Optional[float] = None,
+) -> bool:
+    """Retorna True se existe lockfile recente indicando pipeline YouTube em execução."""
+    if not lock_file.exists():
+        return False
+    try:
+        mtime = lock_file.stat().st_mtime
+    except OSError:
+        return False
+    agora = time.time() if agora_ts is None else agora_ts
+    return (agora - mtime) < max_idade_seg
+
+
+def limpar_temporarios_internos(
+    temp_dir: Path = TEMP_DIR,
+    simular: bool = False,
+    ignorar_lock: bool = False,
+    lock_file: Optional[Path] = None,
+) -> dict[str, Any]:
+    """Remove sobras temporárias internas em temp/ preservando caches, .srt, .json e originais."""
+    resultado: dict[str, Any] = {
+        "removidos": 0,
+        "bytes_liberados": 0,
+        "erros": 0,
+        "arquivos": [],
+        "pulado_por_lock": False,
+    }
+    lock_alvo = lock_file if lock_file is not None else (temp_dir / ".pipeline_youtube.lock")
+    if not ignorar_lock and pipeline_youtube_ativo(lock_alvo):
+        print("[limpeza] Aviso: lock ativo do pipeline YouTube detectado; pulando temporários internos.")
+        resultado["pulado_por_lock"] = True
+        return resultado
+
+    if not temp_dir.exists():
+        return resultado
+
+    vistos: set[Path] = set()
+    for padrao in PADROES_TEMPORARIOS_TEMP:
+        for caminho in sorted(temp_dir.glob(padrao)):
+            if caminho in vistos or not caminho.is_file():
+                continue
+            vistos.add(caminho)
+            if caminho.name in CACHES_PRESERVADOS_TEMP:
+                continue
+            ok, bytes_lib, err = _remover_arquivo_seguro(caminho, simular=simular)
+            if ok:
+                resultado["removidos"] += 1
+                resultado["bytes_liberados"] += bytes_lib
+                resultado["arquivos"].append(str(caminho))
+            else:
+                resultado["erros"] += 1
+                print(f"[limpeza] Aviso: falha ao remover {caminho.name}: {err}")
+
+    return resultado
+
+
+def _formatar_tamanho(total_bytes: int) -> str:
+    """Formata bytes em MB ou GB para resumo de limpeza."""
+    gb = total_bytes / (1024 ** 3)
+    if gb >= 1.0:
+        return f"{gb:.2f} GB"
+    mb = total_bytes / (1024 ** 2)
+    return f"{mb:.2f} MB"
+
+
+def executar_limpeza(
+    simular: bool = False,
+    somente_originais: bool = False,
+    somente_cortes: bool = False,
+    somente_temporarios: bool = False,
+    max_dias_kwai: int = MAX_DIAS_AGUARDANDO_KWAI_PADRAO,
+    ignorar_lock: bool = False,
+) -> dict[str, dict[str, Any]]:
+    """Executa as rotinas de limpeza selecionadas e imprime resumo formatado."""
+    executar_todas = not (somente_originais or somente_cortes or somente_temporarios)
+    resultados: dict[str, dict[str, Any]] = {}
+    tarefas: Optional[list[dict[str, Any]]] = None
+
+    if executar_todas or somente_originais:
+        tarefas = manifesto.carregar_tarefas()
+        resultados["originais"] = limpar_videos_originais(tarefas, simular=simular)
+
+    if executar_todas or somente_cortes:
+        if tarefas is None:
+            tarefas = manifesto.carregar_tarefas()
+        resultados["cortes"] = limpar_cortes_prontos(
+            tarefas,
+            max_dias_kwai=max_dias_kwai,
+            simular=simular,
+        )
+
+    if executar_todas or somente_temporarios:
+        resultados["temporarios"] = limpar_temporarios_internos(
+            simular=simular,
+            ignorar_lock=ignorar_lock,
+        )
+
+    total_removidos = sum(r.get("removidos", 0) for r in resultados.values())
+    total_bytes = sum(r.get("bytes_liberados", 0) for r in resultados.values())
+    total_erros = sum(r.get("erros", 0) for r in resultados.values())
+    modo = "SIMULAÇÃO" if simular else "EXECUÇÃO"
+    print(
+        f"[limpeza] ({modo}) Removidos: {total_removidos} arquivo(s), "
+        f"Liberados: {_formatar_tamanho(total_bytes)}, Erros: {total_erros}"
+    )
+    return resultados
+
+
+def main(argv: Optional[list[str]] = None) -> None:
+    """Ponto de entrada CLI para limpeza automática de disco."""
+    parser = argparse.ArgumentParser(description="Limpeza automática de disco do pipeline de cortes.")
+    parser.add_argument("--simular", action="store_true", help="Simula a limpeza sem remover arquivos.")
+    parser.add_argument("--somente-originais", action="store_true", help="Limpa apenas vídeos originais em temp/.")
+    parser.add_argument("--somente-cortes", action="store_true", help="Limpa apenas cortes prontos elegíveis.")
+    parser.add_argument("--somente-temporarios", action="store_true", help="Limpa apenas sobras temporárias internas.")
+    parser.add_argument(
+        "--max-dias-kwai",
+        type=int,
+        default=MAX_DIAS_AGUARDANDO_KWAI_PADRAO,
+        help="Dias máximos aguardando publicação no Kwai antes de expirar.",
+    )
+    parser.add_argument("--ignorar-lock", action="store_true", help="Ignora lock ativo do pipeline YouTube.")
+    args = parser.parse_args(argv)
+
+    executar_limpeza(
+        simular=args.simular,
+        somente_originais=args.somente_originais,
+        somente_cortes=args.somente_cortes,
+        somente_temporarios=args.somente_temporarios,
+        max_dias_kwai=args.max_dias_kwai,
+        ignorar_lock=args.ignorar_lock,
+    )
+
+
+if __name__ == "__main__":
+    main()

@@ -1,4 +1,6 @@
+import os
 import tempfile
+import time
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -357,3 +359,79 @@ class TestLimpezaCortesProntos(unittest.TestCase):
             self.assertFalse(c2.exists())
             self.assertNotIn("p1_1", updates_recebidos)
             self.assertIn("p2_1", updates_recebidos)
+
+
+class TestLimpezaTemporariosECli(unittest.TestCase):
+    def test_remove_sobras_temporarias_e_preserva_caches_srt_json_e_originais(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            temp_dir = Path(tmp)
+            temporarios = [
+                "gancho_1.mp4",
+                "conteudo_1.mp4",
+                "cartela_intro_1.mp4",
+                "intro_1.mp3",
+                "frame_cartela_intro_1.png",
+                "lista_concat_longo.txt",
+                "yt_upload_1.mp4",
+                "norm_yt_1.mp4",
+                "concat_yt_1.txt",
+            ]
+            preservados = [
+                "norm_abertura_16x9.mp4",
+                "norm_encerramento_16x9.mp4",
+                "norm_selo_9x16.mp4",
+                "video.srt",
+                "tarefas_corte.json",
+                "20261202_abc12345678_orig.mp4",
+            ]
+            for nome in temporarios + preservados:
+                (temp_dir / nome).write_bytes(b"x" * 64)
+
+            res = limpeza.limpar_temporarios_internos(temp_dir=temp_dir, simular=False, ignorar_lock=True)
+            self.assertEqual(res["removidos"], 9)
+            self.assertEqual(res["bytes_liberados"], 9 * 64)
+            for nome in temporarios:
+                self.assertFalse((temp_dir / nome).exists(), f"Deveria ter removido {nome}")
+            for nome in preservados:
+                self.assertTrue((temp_dir / nome).exists(), f"Deveria ter preservado {nome}")
+
+    def test_lock_ativo_pula_temporarios_mas_lock_orfao_e_ignorar_lock_permitem(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            temp_dir = Path(tmp)
+            lock_file = temp_dir / ".pipeline_youtube.lock"
+            lock_file.write_text("1234", encoding="utf-8")
+            alvo = temp_dir / "gancho_1.mp4"
+            alvo.write_bytes(b"x" * 32)
+
+            res_bloqueado = limpeza.limpar_temporarios_internos(
+                temp_dir=temp_dir, simular=False, ignorar_lock=False, lock_file=lock_file
+            )
+            self.assertEqual(res_bloqueado["removidos"], 0)
+            self.assertTrue(alvo.exists())
+
+            res_ignorado = limpeza.limpar_temporarios_internos(
+                temp_dir=temp_dir, simular=False, ignorar_lock=True, lock_file=lock_file
+            )
+            self.assertEqual(res_ignorado["removidos"], 1)
+            self.assertFalse(alvo.exists())
+
+            alvo.write_bytes(b"x" * 32)
+            quatro_horas_atras = time.time() - (4 * 3600)
+            os.utime(lock_file, (quatro_horas_atras, quatro_horas_atras))
+            res_orfao = limpeza.limpar_temporarios_internos(
+                temp_dir=temp_dir, simular=False, ignorar_lock=False, lock_file=lock_file
+            )
+            self.assertEqual(res_orfao["removidos"], 1)
+            self.assertFalse(alvo.exists())
+
+    def test_cli_somente_cortes_e_simular_chamam_apenas_rotinas_esperadas(self):
+        with patch("limpeza.executar_limpeza") as mock_exec:
+            limpeza.main(["--somente-cortes", "--simular"])
+            mock_exec.assert_called_once_with(
+                simular=True,
+                somente_originais=False,
+                somente_cortes=True,
+                somente_temporarios=False,
+                max_dias_kwai=7,
+                ignorar_lock=False,
+            )
