@@ -514,19 +514,6 @@ def main() -> None:
     # Prioriza via Ponderador Dinâmico (Afinidade 35% + Urgência/Temperatura 25% + Frescor 25% + Packaging 15%)
     renderizadas = ponderador_fila.rankear_tarefas(renderizadas, agora=agora_dt)
 
-    # Reorganiza slots no YouTube caso existam cortes novos mais quentes que os agendados futuros
-    if not args.sem_reorganizar and not args.ids:
-        try:
-            import reagendador_youtube
-            reagendador_youtube.reorganizar_grade_youtube(
-                tarefas_manifesto=tarefas,
-                cortes_novos_renderizados=renderizadas,
-                simular=args.simular,
-                agora=agora_dt,
-            )
-        except Exception as e:
-            print(f"⚠️ Aviso ao verificar reorganização de grade: {e}")
-
     if not renderizadas:
         print("⚠️ Nenhum corte elegível com status 'renderizado' encontrado no manifesto!")
         print("-> Execute primeiro: python cortes.py para gerar os arquivos de vídeo.")
@@ -545,7 +532,9 @@ def main() -> None:
             if longos_disp:
                 selecionadas = longos_disp[:1] + shorts_disp[: args.limite - 1]
             else:
-                selecionadas = renderizadas
+                selecionadas = renderizadas[: args.limite]
+        elif args.limite and args.limite > 0:
+            selecionadas = renderizadas[: args.limite]
         else:
             selecionadas = renderizadas
     else:
@@ -572,6 +561,8 @@ def main() -> None:
                 p = p.strip()
                 if p.isdigit() and 1 <= int(p) <= len(renderizadas):
                     selecionadas.append(renderizadas[int(p) - 1])
+        if args.limite and args.limite > 0:
+            selecionadas = selecionadas[: args.limite]
 
     if not selecionadas:
         print("Nenhum corte selecionado.")
@@ -579,6 +570,42 @@ def main() -> None:
 
     offset_dias = 1 if args.amanha else 0
     agendar = not args.imediato and not args.privado
+
+    slots_reservados: dict[str, datetime] = {}
+    slots_ocupados_extra: list[datetime] = []
+    slots_liberados: list[datetime] = []
+
+    # Reorganiza slots no YouTube apenas para os cortes selecionados quando houver agendamento
+    if agendar and not args.sem_reorganizar and not args.ids:
+        try:
+            import reagendador_youtube
+            remanejamentos = reagendador_youtube.reorganizar_grade_youtube(
+                tarefas_manifesto=tarefas,
+                cortes_novos_renderizados=selecionadas,
+                simular=args.simular,
+                agora=agora_dt,
+                por_dia=args.por_dia,
+                slots_custom=args.slots,
+                intervalo_min_minutos=args.intervalo_min,
+            )
+            chave_ok = "simulado" if args.simular else "executado"
+            for r in remanejamentos:
+                if not r.get(chave_ok):
+                    continue
+                c_novo_id = r["corte_novo"].get("id")
+                if c_novo_id and r.get("slot_alvo_brt"):
+                    slots_reservados[c_novo_id] = r["slot_alvo_brt"]
+                    slots_liberados.append(r["slot_alvo_brt"])
+                if r.get("novo_slot_antigo_brt"):
+                    slots_ocupados_extra.append(r["novo_slot_antigo_brt"])
+
+            if not args.simular and any(r.get("executado") for r in remanejamentos):
+                # Recarrega o manifesto após os updates atômicos para garantir 100% de sincronia
+                tarefas = manifesto.carregar()
+                slots_ocupados_extra = []
+                slots_liberados = []
+        except Exception as e:
+            print(f"⚠️ Aviso ao verificar reorganização de grade: {e}")
 
     # 3. Planeja a agenda sem colisões
     if agendar:
@@ -590,9 +617,28 @@ def main() -> None:
             offset_dias=offset_dias,
             intervalo_min_minutos=args.intervalo_min,
             intercalar=not args.sem_intercalar,
+            agora=agora_dt,
+            slots_reservados=slots_reservados,
+            slots_ocupados_extra=slots_ocupados_extra,
+            slots_liberados=slots_liberados,
         )
         if args.limite and args.limite > 0:
             plano = plano[:args.limite]
+
+        ocupados_validacao = agendador.extrair_slots_ocupados(tarefas, agora=agora_dt)
+        if slots_ocupados_extra:
+            ocupados_validacao.extend(slots_ocupados_extra)
+        conflitos = agendador.validar_plano_sem_colisoes(
+            plano,
+            ocupados_base=ocupados_validacao,
+            intervalo_min_minutos=args.intervalo_min,
+            slots_liberados=slots_liberados,
+        )
+        if conflitos:
+            print("❌ Conflito detectado no planejamento da agenda! Abortando por segurança:")
+            for c in conflitos:
+                print(f"   • {c}")
+            sys.exit(1)
 
         agendador.imprimir_plano_agenda(
             plano,

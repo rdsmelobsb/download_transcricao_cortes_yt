@@ -168,6 +168,50 @@ def _gerar_proximos_slots_livres(
     return livres
 
 
+def _remover_uma_ocorrencia(lista: list[datetime], alvo: datetime) -> None:
+    """Remove apenas a primeira ocorrência exata de `alvo` em `lista`, se existir."""
+    for i, item in enumerate(lista):
+        if item == alvo:
+            lista.pop(i)
+            return
+
+
+def validar_plano_sem_colisoes(
+    plano: list[tuple[dict[str, Any], datetime, str]],
+    ocupados_base: list[datetime],
+    intervalo_min_minutos: int = INTERVALO_MINIMO_PADRAO_MIN,
+    slots_liberados: Optional[list[datetime]] = None,
+) -> list[str]:
+    """
+    Verifica se o plano gerado possui qualquer colisão interna ou contra os slots ocupados.
+    Retorna lista de mensagens de conflito (vazia quando válido).
+    """
+    ocupados = list(ocupados_base)
+    for dt_lib in slots_liberados or []:
+        _remover_uma_ocorrencia(ocupados, dt_lib)
+
+    conflitos: list[str] = []
+    alocados_plano: list[tuple[str, datetime]] = []
+
+    for tarefa, dt_brt, _ in plano:
+        tid = str(tarefa.get("id") or "?")
+        for dt_occ in ocupados:
+            diff = abs((dt_brt - dt_occ).total_seconds()) / 60.0
+            if diff < intervalo_min_minutos:
+                conflitos.append(
+                    f"[{tid}] em {dt_brt.strftime('%Y-%m-%d %H:%M')} colide com slot ocupado {dt_occ.strftime('%Y-%m-%d %H:%M')} (diff={diff:.0f}m < {intervalo_min_minutos}m)"
+                )
+        for outro_id, outro_dt in alocados_plano:
+            diff = abs((dt_brt - outro_dt).total_seconds()) / 60.0
+            if diff < intervalo_min_minutos:
+                conflitos.append(
+                    f"[{tid}] em {dt_brt.strftime('%Y-%m-%d %H:%M')} colide com [{outro_id}] em {outro_dt.strftime('%Y-%m-%d %H:%M')} (diff={diff:.0f}m < {intervalo_min_minutos}m)"
+                )
+        alocados_plano.append((tid, dt_brt))
+
+    return conflitos
+
+
 def planejar_agenda(
     tarefas_manifesto: list[dict[str, Any]],
     tarefas_selecionadas: list[dict[str, Any]],
@@ -177,11 +221,17 @@ def planejar_agenda(
     intervalo_min_minutos: int = INTERVALO_MINIMO_PADRAO_MIN,
     intercalar: bool = True,
     agora: Optional[datetime] = None,
+    slots_reservados: Optional[dict[str, datetime]] = None,
+    slots_ocupados_extra: Optional[list[datetime]] = None,
+    slots_liberados: Optional[list[datetime]] = None,
 ) -> list[tuple[dict[str, Any], datetime, str]]:
     """
     Calcula o calendário sem colisões para todos os cortes selecionados.
 
     Estratégia:
+      - Reserva explicitamente os slots nobres libertados por reagendamento
+        (`slots_reservados`) e incorpora os novos horários dos vídeos
+        postergados (`slots_ocupados_extra`) antes do planejamento.
       - Intercala cortes por vídeo de origem (diversidade diária).
       - Se a grade ativa for a padrão de 3/dia (11:30, 17:30, 20:30), tenta
         respeitar o 'horario_sugerido' de cada corte alocando-o no primeiro dia
@@ -196,14 +246,34 @@ def planejar_agenda(
     grade = obter_grade_horarios(por_dia=por_dia, slots_custom=slots_custom)
     ocupados = extrair_slots_ocupados(tarefas_manifesto, agora=agora)
 
-    fila = intercalar_por_origem(tarefas_selecionadas) if intercalar else list(tarefas_selecionadas)
+    for dt_lib in slots_liberados or []:
+        _remover_uma_ocorrencia(ocupados, dt_lib)
+
+    if slots_ocupados_extra:
+        ocupados.extend(slots_ocupados_extra)
+        ocupados.sort()
+
+    todos_ocupados = list(ocupados)
+    reservados_map = slots_reservados or {}
     plano: list[tuple[dict[str, Any], datetime, str]] = []
+    restantes: list[dict[str, Any]] = []
+
+    for tarefa in tarefas_selecionadas:
+        tid = tarefa.get("id")
+        if tid and tid in reservados_map:
+            dt_nobre = reservados_map[tid]
+            plano.append((tarefa, dt_nobre, brt_para_utc_iso(dt_nobre)))
+            todos_ocupados.append(dt_nobre)
+        else:
+            restantes.append(tarefa)
+
+    todos_ocupados.sort()
+    fila = intercalar_por_origem(restantes) if intercalar else list(restantes)
 
     usar_afinidade_horario = (grade == GRADES_POR_DIA[3])
 
-    if usar_afinidade_horario:
+    if usar_afinidade_horario and fila:
         limite_minimo = agora + timedelta(minutes=FOLGA_MINIMA_AGORA_MIN)
-        todos_ocupados = list(ocupados)
 
         # Agrupa por horario_sugerido e aplica rotação cíclica entre as faixas (11:30, 17:30, 20:30)
         # para garantir que o mesmo dia receba 3 vídeos de origens/temas diferentes!
@@ -242,10 +312,10 @@ def planejar_agenda(
                 raise RuntimeError(f"Não foi possível encontrar slot livre para {tarefa['id']}.")
 
             plano.append((tarefa, alocado, brt_para_utc_iso(alocado)))
-    else:
+    elif fila:
         slots_livres = _gerar_proximos_slots_livres(
             grade=grade,
-            ocupados=ocupados,
+            ocupados=todos_ocupados,
             quantidade=len(fila),
             agora=agora,
             offset_dias=offset_dias,
