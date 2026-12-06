@@ -97,6 +97,7 @@ def main() -> None:
     parser.add_argument("--top", type=int, default=3, help="Quantidade dos melhores cortes para postar por execução (padrão: 3).")
     parser.add_argument("--serial", help="Serial ou endereço TCP ADB específico (ex: 127.0.0.1:6610). Se omitido, detecta automaticamente.")
     parser.add_argument("--limite-metricas", type=int, default=20, help="Quantidade de vídeos recentes para auditar métricas (padrão: 20).")
+    parser.add_argument("--espera-metricas", type=int, default=20, help="Espera em segundos pós-publicação antes de auditar o Kwai (padrão: 20).")
     parser.add_argument("--sem-metricas", action="store_true", help="Pula a coleta de métricas após publicar.")
     args = parser.parse_args()
 
@@ -133,7 +134,14 @@ def main() -> None:
         )
 
         if not args.sem_metricas:
-            cmd_met = [py, "avaliar_metricas_kwai.py", "--limite", str(args.limite_metricas)]
+            cmd_met = [
+                py,
+                "avaliar_metricas_kwai.py",
+                "--limite",
+                str(args.limite_metricas),
+                "--espera-inicial",
+                str(args.espera_metricas),
+            ]
             if args.serial:
                 cmd_met.extend(["--serial", args.serial])
 

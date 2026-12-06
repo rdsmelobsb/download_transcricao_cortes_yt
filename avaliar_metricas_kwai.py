@@ -132,72 +132,212 @@ def _swipe_adb(device, x1: int, y1: int, x2: int, y2: int, duration_ms: int = 32
     device.shell(f"input swipe {int(x1)} {int(y1)} {int(x2)} {int(y2)} {int(duration_ms)}")
 
 
-def abrir_perfil_kwai(device) -> None:
-    """Garante que o app Kwai está em primeiro plano e posicionado na aba 'Perfil'."""
-    atual = device.app_current()
-    if atual.get("package") != KWAI_PACKAGE:
-        print("🚀 Abrindo app Kwai (com.kwai.video)...")
-        device.app_start(KWAI_PACKAGE)
-        time.sleep(5.0)
+def acordar_tela_adb(device) -> None:
+    """Acorda o ecrã do dispositivo/emulador e dispensa eventual lockscreen antes da navegação."""
+    try:
+        device.screen_on()
+    except Exception:
+        pass
+    try:
+        device.shell("input keyevent KEYCODE_WAKEUP")
+        device.shell("wm dismiss-keyguard")
+    except Exception:
+        pass
+    time.sleep(0.8)
 
-    # Sai de telas React Native / popups (ex: KwaiRnActivity / moedas)
+    try:
+        if not device.info.get("screenOn", True):
+            device.screen_on()
+            device.shell("input keyevent KEYCODE_WAKEUP")
+            device.shell("wm dismiss-keyguard")
+            time.sleep(0.8)
+    except Exception:
+        pass
+
+
+def _dispensar_overlays_kwai(device) -> None:
+    """Sai de telas React Native/popups e fecha modais de splash ou promoção."""
     for _ in range(5):
-        atual = device.app_current()
+        try:
+            atual = device.app_current()
+        except Exception:
+            break
         if "KwaiRnActivity" in (atual.get("activity") or ""):
             device.press("back")
-            time.sleep(1.2)
+            time.sleep(1.0)
         else:
             break
 
-    # Pula possível splash ad inicial
-    for skip_txt in ("Pular", "Skip", "Fechar"):
-        el = device(textContains=skip_txt)
-        if el.exists:
-            el.click()
-            time.sleep(1.5)
-            break
-
-    # Clica na aba 'Perfil' caso não esteja vendo os thumbs do perfil
-    if not device(resourceId="com.kwai.video.basis_extension:id/thumb").exists:
-        encontrou_perfil = False
-        for _ in range(4):
-            aba_perfil = device(resourceId="com.kwai.video.basis:id/id_home_bottom_tab_me")
-            if not aba_perfil.exists:
-                aba_perfil = device(resourceId="com.kwai.video.basis:id/consume_tab_text", text="Perfil")
-            if aba_perfil.exists:
-                aba_perfil.click()
-                time.sleep(2.5)
-                encontrou_perfil = True
+    for skip_txt in ("Pular", "Skip", "Fechar", "Agora não", "Depois"):
+        try:
+            el = device(textContains=skip_txt)
+            if el.exists:
+                el.click()
+                time.sleep(1.2)
                 break
-            device.press("back")
-            time.sleep(1.2)
+        except Exception:
+            continue
 
-        # Se estava preso em tela de edição/descarte, reinicia o app limpo e vai ao Perfil
-        if not encontrou_perfil:
+
+def _clicar_aba_perfil(device, timeout: float = 10.0) -> bool:
+    """Localiza e clica na aba 'Perfil' usando estritamente seletores de UI (sem coordenadas fixas)."""
+    try:
+        _, h = device.window_size()
+    except Exception:
+        h = 1280
+    limite_barra_inferior = int(h * 0.75)
+
+    fim = time.time() + timeout
+    while time.time() < fim:
+        for seletor in (
+            device(resourceId="com.kwai.video.basis:id/id_home_bottom_tab_me"),
+            device(resourceId="com.kwai.video.basis:id/consume_tab_text", text="Perfil"),
+        ):
+            try:
+                if seletor.exists:
+                    seletor.click()
+                    time.sleep(2.0)
+                    return True
+            except Exception:
+                continue
+
+        # Fallback por texto/descrição restrito à barra inferior de navegação
+        for criterios in (
+            {"text": "Perfil"},
+            {"text": "Eu"},
+            {"text": "Me"},
+            {"descriptionContains": "Perfil"},
+        ):
+            try:
+                for match in device(**criterios):
+                    bounds = match.info.get("bounds") or {}
+                    top = bounds.get("top", 0)
+                    bottom = bounds.get("bottom", 0)
+                    left = bounds.get("left", 0)
+                    right = bounds.get("right", 0)
+                    if top >= limite_barra_inferior and right > left and bottom > top:
+                        device.click((left + right) // 2, (top + bottom) // 2)
+                        time.sleep(2.0)
+                        return True
+            except Exception:
+                continue
+
+        time.sleep(0.5)
+
+    return False
+
+
+def _aguardar_grade_perfil(device, timeout: float = 8.0) -> bool:
+    """Aguarda a grade de vídeos ou cabeçalho do perfil carregar via polling."""
+    fim = time.time() + timeout
+    while time.time() < fim:
+        try:
+            if (
+                device(resourceId="com.kwai.video.basis_extension:id/thumb").exists
+                or device(resourceId="com.kwai.video.basis:id/user_name").exists
+                or device(textContains="Publicações").exists
+                or device(textContains="Curtidas").exists
+            ):
+                return True
+        except Exception:
+            pass
+        time.sleep(0.5)
+    return False
+
+
+def _aguardar_app_primeiro_plano(device, timeout: float = 12.0) -> bool:
+    """Aguarda o pacote com.kwai.video assumir o primeiro plano após app_start."""
+    fim = time.time() + timeout
+    while time.time() < fim:
+        try:
+            atual = device.app_current()
+            if atual.get("package") == KWAI_PACKAGE:
+                return True
+        except Exception:
+            pass
+        time.sleep(0.6)
+    return False
+
+
+def abrir_perfil_kwai(device, max_tentativas: int = 2) -> bool:
+    """
+    Acorda a tela via ADB, força o retorno limpo ao ecrã inicial do Kwai e
+    navega deterministicamente para a aba 'Perfil' via seletores de UI.
+    """
+    acordar_tela_adb(device)
+
+    for tentativa in range(1, max_tentativas + 1):
+        print(f"🚀 Reiniciando Kwai para estado inicial determinístico (tentativa {tentativa}/{max_tentativas})...")
+        try:
             device.app_stop(KWAI_PACKAGE)
-            time.sleep(1.5)
-            device.app_start(KWAI_PACKAGE)
-            time.sleep(6.5)
-            for skip_txt in ("Pular", "Skip", "Fechar"):
-                el = device(textContains=skip_txt)
-                if el.exists:
-                    el.click()
-                    time.sleep(1.5)
-                    break
-            aba_perfil = device(resourceId="com.kwai.video.basis:id/id_home_bottom_tab_me")
-            if not aba_perfil.exists:
-                aba_perfil = device(resourceId="com.kwai.video.basis:id/consume_tab_text", text="Perfil")
-            if aba_perfil.exists:
-                aba_perfil.click()
-                time.sleep(2.5)
+        except Exception:
+            pass
+        try:
+            device.shell(f"am force-stop {KWAI_PACKAGE}")
+        except Exception:
+            pass
+        time.sleep(2.0)
 
-    # Garante que estamos no topo do perfil e depois desce só o suficiente para expor a grade
-    # Usa 0.62*h como origem do swipe para nunca acertar a barra inferior (ex: y=934 em BlueStacks 720x1280)
-    w, h = device.window_size()
-    _swipe_adb(device, int(w * 0.5), int(h * 0.28), int(w * 0.5), int(h * 0.65), duration_ms=300)
-    time.sleep(1.0)
-    _swipe_adb(device, int(w * 0.5), int(h * 0.62), int(w * 0.5), int(h * 0.20), duration_ms=350)
-    time.sleep(1.2)
+        device.app_start(KWAI_PACKAGE)
+        _aguardar_app_primeiro_plano(device, timeout=12.0)
+        time.sleep(2.5)
+
+        _dispensar_overlays_kwai(device)
+
+        if _clicar_aba_perfil(device, timeout=10.0):
+            _dispensar_overlays_kwai(device)
+            if _aguardar_grade_perfil(device, timeout=8.0):
+                return True
+
+        try:
+            atual = device.app_current()
+            print(f"⚠️ Navegação para 'Perfil' não confirmada na tentativa {tentativa} (tela atual: {atual}).")
+        except Exception:
+            print(f"⚠️ Navegação para 'Perfil' não confirmada na tentativa {tentativa}.")
+
+    return False
+
+
+def _buscar_coord_primeiro_video_no_xml(xml: str, altura_tela: int) -> Optional[tuple[int, int]]:
+    """Extrai o centro (x, y) do primeiro thumb não-fixado dentro da faixa segura da tela."""
+    root = ET.fromstring(xml)
+    fixados_bounds: list[tuple[int, int, int, int]] = []
+    thumbs_bounds: list[tuple[int, int, int, int]] = []
+    limite_inferior_y = int(altura_tela * 0.80)
+
+    for node in root.iter("node"):
+        rid = (node.attrib.get("resource-id") or "").strip()
+        txt = (node.attrib.get("text") or "").strip()
+        bounds = parsear_bounds(node.attrib.get("bounds", ""))
+        if rid == "com.kwai.video.basis:id/id_home_bottom_tab_me" and bounds[1] > 0:
+            limite_inferior_y = min(limite_inferior_y, bounds[1] - 12)
+        elif rid == "com.kwai.video.basis_extension:id/top_label" or "fixado" in txt.lower():
+            if bounds != (0, 0, 0, 0):
+                fixados_bounds.append(bounds)
+        elif rid == "com.kwai.video.basis_extension:id/thumb":
+            larg = bounds[2] - bounds[0]
+            alt = bounds[3] - bounds[1]
+            if larg >= 100 and alt >= int(larg * 0.9):
+                thumbs_bounds.append(bounds)
+
+    thumbs_bounds.sort(key=lambda b: (b[1] // 50, b[0]))
+    limite_superior_y = int(altura_tela * 0.22)
+
+    for tb in thumbs_bounds:
+        x1, y1, x2, y2 = tb
+        eh_fixado = False
+        for fb in fixados_bounds:
+            fx1, fy1, fx2, fy2 = fb
+            if fx1 >= x1 - 10 and fx2 <= x2 + 10 and fy1 >= y1 - 10 and fy2 <= y2 + 10:
+                eh_fixado = True
+                break
+        if not eh_fixado:
+            cx = (x1 + x2) // 2
+            cy = (y1 + y2) // 2
+            if limite_superior_y <= cy <= limite_inferior_y:
+                return cx, cy
+
+    return None
 
 
 def localizar_primeiro_video_nao_fixado(device) -> Optional[tuple[int, int]]:
@@ -205,57 +345,39 @@ def localizar_primeiro_video_nao_fixado(device) -> Optional[tuple[int, int]]:
     Analisa a grade do perfil do Kwai e encontra o centro (x, y) do primeiro
     vídeo NÃO fixado no topo (ou seja, o corte mais recente postado).
     """
-    abrir_perfil_kwai(device)
+    if not abrir_perfil_kwai(device):
+        return None
+
     w, h = device.window_size()
 
-    # Tenta até 4 rolagens leves para encontrar cards não fixados visíveis
-    for tentativa in range(4):
+    # Inspeciona o XML atual ANTES de rolar; só rola se nenhum thumb válido estiver visível
+    for tentativa in range(5):
         xml = device.dump_hierarchy()
-        root = ET.fromstring(xml)
+        coord = _buscar_coord_primeiro_video_no_xml(xml, h)
+        if coord:
+            return coord
 
-        fixados_bounds: list[tuple[int, int, int, int]] = []
-        thumbs_bounds: list[tuple[int, int, int, int]] = []
-        limite_inferior_y = int(h * 0.88)
-
-        for node in root.iter("node"):
-            rid = (node.attrib.get("resource-id") or "").strip()
-            bounds = parsear_bounds(node.attrib.get("bounds", ""))
-            if rid == "com.kwai.video.basis:id/id_home_bottom_tab_me" and bounds[1] > 0:
-                limite_inferior_y = min(limite_inferior_y, bounds[1] - 10)
-            elif rid == "com.kwai.video.basis_extension:id/top_label":
-                fixados_bounds.append(bounds)
-            elif rid == "com.kwai.video.basis_extension:id/thumb":
-                # Exige card praticamente inteiro (altura >= 90% da largura), evitando cards
-                # fixados parcialmente rolados no topo cujo selo 'top_label' já saiu da tela
-                larg = bounds[2] - bounds[0]
-                alt = bounds[3] - bounds[1]
-                if larg >= 100 and alt >= int(larg * 0.9):
-                    thumbs_bounds.append(bounds)
-
-        # Ordena por linha (y1 // 50) e depois coluna (x1) -> ordem de leitura da grade
-        thumbs_bounds.sort(key=lambda b: (b[1] // 50, b[0]))
-
-        for tb in thumbs_bounds:
-            x1, y1, x2, y2 = tb
-            eh_fixado = False
-            for fb in fixados_bounds:
-                fx1, fy1, fx2, fy2 = fb
-                # Se o selo 'Fixado no topo' cai dentro do retângulo deste thumb
-                if fx1 >= x1 - 10 and fx2 <= x2 + 10 and fy1 >= y1 - 10 and fy2 <= y2 + 10:
-                    eh_fixado = True
-                    break
-            if not eh_fixado:
-                cx = (x1 + x2) // 2
-                cy = (y1 + y2) // 2
-                # Evita clicar na área do widget flutuante de moedas (topo esquerdo) ou barra inferior
-                if int(h * 0.28) <= cy <= limite_inferior_y:
-                    return cx, cy
-
-        # Se só havia fixados ou cabeçalho visível, rola um pouco para baixo (acima da barra inferior)
-        _swipe_adb(device, int(w * 0.5), int(h * 0.62), int(w * 0.5), int(h * 0.20), duration_ms=350)
-        time.sleep(1.2)
+        if tentativa < 4:
+            _swipe_adb(device, int(w * 0.5), int(h * 0.62), int(w * 0.5), int(h * 0.25), duration_ms=350)
+            time.sleep(1.2)
 
     return None
+
+
+def _player_aberto(device) -> bool:
+    """Verifica se a UI atual corresponde ao player de vídeo do Kwai."""
+    for rid in (
+        "com.kwai.video.basis:id/bottom_browse_record_text",
+        "com.kwai.video.basis:id/like_count_view",
+        "com.kwai.video.basis:id/comment_count_view",
+        "com.kwai.video.basis:id/slide_play_tv_user_info_desc",
+    ):
+        try:
+            if device(resourceId=rid).exists:
+                return True
+        except Exception:
+            continue
+    return False
 
 
 # =====================================================================
@@ -290,18 +412,19 @@ def coletar_metricas_kwai(
     device.click(cx, cy)
     time.sleep(2.5)
 
-    # Verifica se entrou efetivamente no player do vídeo (evita coletar zeros fora do player)
-    if not (
-        device(resourceId="com.kwai.video.basis:id/bottom_browse_record_text").exists
-        or device(resourceId="com.kwai.video.basis:id/like_count_view").exists
-    ):
-        print("⚠️ Player ainda não abriu, tentando novo toque...")
+    # Verifica se entrou efetivamente no player; caso contrário re-localiza dinamicamente
+    if not _player_aberto(device):
+        print("⚠️ Player ainda não abriu, dispensando eventuais overlays e re-localizando thumb...")
+        _dispensar_overlays_kwai(device)
+        w_tmp, h_tmp = device.window_size()
+        _swipe_adb(device, int(w_tmp * 0.5), int(h_tmp * 0.62), int(w_tmp * 0.5), int(h_tmp * 0.35), duration_ms=300)
+        time.sleep(1.2)
+        coord_retry = _buscar_coord_primeiro_video_no_xml(device.dump_hierarchy(), h_tmp)
+        if coord_retry:
+            cx, cy = coord_retry
         device.click(cx, cy)
         time.sleep(2.5)
-        if not (
-            device(resourceId="com.kwai.video.basis:id/bottom_browse_record_text").exists
-            or device(resourceId="com.kwai.video.basis:id/like_count_view").exists
-        ):
+        if not _player_aberto(device):
             print("❌ Não foi possível abrir o player do vídeo no Kwai (verifique se a tela está desbloqueada).")
             return []
 
@@ -550,6 +673,12 @@ def main() -> None:
         "--serial",
         help="Serial ou endereço TCP ADB específico (ex: 127.0.0.1:6610).",
     )
+    parser.add_argument(
+        "--espera-inicial",
+        type=int,
+        default=20,
+        help="Intervalo em segundos antes de auditar para estabilização pós-publicação (padrão: 20).",
+    )
     args = parser.parse_args()
 
     try:
@@ -564,6 +693,10 @@ def main() -> None:
     if not tarefas_kwai:
         print("⚠️ Nenhum corte publicado no Kwai registrado no manifesto.")
         sys.exit(0)
+
+    if args.espera_inicial > 0:
+        print(f"⏳ Aguardando {args.espera_inicial}s para estabilização pós-publicação no Kwai...")
+        time.sleep(args.espera_inicial)
 
     device, _serial = publicar_kwai.conectar_dispositivo(args.serial)
     coletados = coletar_metricas_kwai(device, tarefas_kwai, limite=args.limite)
