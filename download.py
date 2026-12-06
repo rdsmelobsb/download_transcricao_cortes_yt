@@ -1,5 +1,6 @@
 import argparse
 import json
+import re
 import unicodedata
 import uuid
 from pathlib import Path
@@ -30,6 +31,20 @@ ARCHIVE_FILE = BASE_DIR / "historico_downloads.txt"
 # =====================================================================
 # 2. CONFIGURAÇÃO BASE E FILTROS DO YT-DLP
 # =====================================================================
+
+PALAVRAS_BLOQUEADAS_PADRAO: tuple[str, ...] = (
+    "livro",
+    "literatura",
+    "poesia",
+    "romance",
+    "exposicao",
+    "concerto",
+    "cinema",
+    "teatro",
+    "musica",
+    "orquestra",
+    "coral",
+)
 
 def _opcoes_base_ydl(output_template: str) -> dict:
     """Retorna as opções comuns do yt-dlp, incluindo autenticação via cookies."""
@@ -64,6 +79,29 @@ def _normalizar_texto(texto: str) -> str:
     return sem_acento.lower().strip()
 
 
+def _termo_casa_titulo(termo_norm: str, titulo_norm: str) -> bool:
+    """Verifica se termo aparece no título iniciando uma palavra (evita falso positivo de substring)."""
+    if not termo_norm or not titulo_norm:
+        return False
+    return bool(re.search(rf"(?<!\w){re.escape(termo_norm)}", titulo_norm))
+
+
+def combinar_palavras_bloqueadas(canal: dict) -> list[str]:
+    """Combina a blacklist padrão com os termos específicos do canal sem duplicatas."""
+    base = list(PALAVRAS_BLOQUEADAS_PADRAO) if canal.get("usar_bloqueios_padrao", True) else []
+    especificas = canal.get("palavras_bloqueadas") or []
+    combinadas: list[str] = []
+    vistos: set[str] = set()
+    for termo in [*base, *especificas]:
+        if not termo or not str(termo).strip():
+            continue
+        norm = _normalizar_texto(str(termo))
+        if norm and norm not in vistos:
+            vistos.add(norm)
+            combinadas.append(str(termo).strip())
+    return combinadas
+
+
 def criar_filtro_video(
     duracao_min: Optional[int] = None,
     duracao_max: Optional[int] = None,
@@ -94,10 +132,10 @@ def criar_filtro_video(
         titulo_norm = _normalizar_texto(info.get("title") or "")
         if titulo_norm:
             for termo in bloqueadas_norm:
-                if termo in titulo_norm:
+                if _termo_casa_titulo(termo, titulo_norm):
                     return f"Ignorado (filtro editorial — bloqueado '{termo}'): {info.get('title')}"
 
-            if obrigatorias_norm and not any(termo in titulo_norm for termo in obrigatorias_norm):
+            if obrigatorias_norm and not any(_termo_casa_titulo(termo, titulo_norm) for termo in obrigatorias_norm):
                 return f"Ignorado (filtro editorial — fora do nicho): {info.get('title')}"
 
         return None
@@ -178,7 +216,7 @@ def monitorar_canais(config_path: Path = CANAIS_FILE, dry_run: bool = False) -> 
         max_recentes = int(canal.get("max_recentes", 3))
         duracao_min = canal.get("duracao_min_segundos")
         duracao_max = canal.get("duracao_max_segundos")
-        palavras_bloqueadas = canal.get("palavras_bloqueadas") or []
+        palavras_bloqueadas = combinar_palavras_bloqueadas(canal)
         palavras_obrigatorias = canal.get("palavras_obrigatorias") or []
 
         print(f"\n=== Verificando: {nome} (últimos {max_recentes} vídeos) ===")

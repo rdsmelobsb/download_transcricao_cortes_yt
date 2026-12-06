@@ -29,6 +29,10 @@
       "arte",
       "literatura",
       "poesia",
+      "livro",
+      "concerto",
+      "exposicao",
+      "romance",
       "homenagem",
       "aniversario"
     ],
@@ -82,7 +86,15 @@
       "campeonato",
       "folclore",
       "carnaval",
-      "turismo cultural"
+      "turismo cultural",
+      "livro",
+      "literatura",
+      "poesia",
+      "romance",
+      "exposicao",
+      "concerto",
+      "musica",
+      "orquestra"
     ]
   },
   {
@@ -121,7 +133,12 @@
       "teatro",
       "turismo",
       "dia nacional",
-      "dia internacional"
+      "dia internacional",
+      "livro",
+      "literatura",
+      "poesia",
+      "romance",
+      "concerto"
     ]
   },
   {
@@ -147,7 +164,25 @@
       "teatro",
       "turismo",
       "dia nacional",
-      "dia internacional"
+      "dia internacional",
+      "livro",
+      "literatura",
+      "poesia",
+      "romance",
+      "concerto"
+    ]
+  },
+  {
+    "nome": "LIVES DO LULA",
+    "url": "https://www.youtube.com/@LulaOficial/streams",
+    "ativo": true,
+    "max_recentes": 2,
+    "duracao_min_segundos": 180,
+    "duracao_max_segundos": null,
+    "palavras_bloqueadas": [
+      "coral",
+      "clipe musical",
+      "homenagem artistica"
     ]
   }
 ]
