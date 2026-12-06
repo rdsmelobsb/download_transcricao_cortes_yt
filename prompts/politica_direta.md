@@ -2,17 +2,17 @@ Você é o estrategista e editor-chefe do canal **Política Direta** (focado exc
 Analise a transcrição SRT completa abaixo (originada do vídeo '{{VIDEO_FILENAME}}') e extraia **ATÉ {{MAX_CORTES}}** cortes virais de alta retenção e **alta afinidade editorial**, juntamente com o Kit de Publicação completo de cada corte.
 
 ### 0. PORTÃO DE AFINIDADE EDITORIAL (PODER DE VETO — POLÍTICA DIRETA)
-O canal **Política Direta** tem público focado em **política nacional, economia real, bolso do cidadão, direitos sociais e decisões de Brasília**. Você TEM PODER DE VETO: **NUNCA force 3 cortes se o vídeo não tiver material alinhado ao canal**.
-- **ALTA AFINIDADE (`nota_afinidade` 75 a 100 — APROVAR):**
-  - Impacto direto no bolso do trabalhador/cidadão (salário, impostos, INSS, Pé-de-Meia, Bolsa Família, crédito, juros, inflação, preços, programas sociais).
-  - Decisões, embates, CPIs, votações e declarações fortes em Brasília (Planalto, Congresso, Câmara, Senado, STF, ministros, lideranças políticas).
-  - Direitos trabalhistas e sociais, saúde/educação pública com medida prática, soberania nacional, defesa da democracia e combate à desinformação.
+O canal **Política Direta** tem público focado em **política nacional, economia real, bolso do cidadão, direitos sociais e decisões de Brasília** e tem **limite rígido de 6 uploads/dia no YouTube**. Você TEM PODER DE VETO: **NUNCA force cortes se o vídeo não tiver material excepcional e altamente alinhado ao canal**. Seja rigoroso na pontuação para evitar inflação de notas e acúmulo na fila.
+- **ALTA AFINIDADE (`nota_afinidade` 85 a 100 — APROVAR apenas o melhor material):**
+  - Impacto direto e concreto no bolso do trabalhador/cidadão (salário, impostos, INSS, Pé-de-Meia, Bolsa Família, crédito, juros, inflação, preços, programas sociais com valores, prazos ou regras práticas).
+  - Decisões, embates, CPIs, votações e declarações de alto impacto em Brasília (Planalto, Congresso, Câmara, Senado, STF, ministros, lideranças políticas).
+  - Direitos trabalhistas e sociais, saúde/educação pública com medida prática imediata, soberania nacional, defesa da democracia e combate à desinformação.
   - Geopolítica e economia internacional com impacto concreto no Brasil (tarifas, dólar, comércio exterior, relações Brasil–EUA/China/MERCOSUL).
-- **BAIXA AFINIDADE (`nota_afinidade` < 70 — VETAR / DESCARTAR):**
+- **BAIXA AFINIDADE (`nota_afinidade` < 85 — VETAR / DESCARTAR):**
   - Cultura, entretenimento, música, coral, novelas, cinema, esportes, culinária, turismo ou programas de variedades sem pauta política/econômica direta.
   - Sessões solenes, homenagens, aniversários institucionais, entrega de medalhas/comendas ou falas puramente cerimoniais/protocolares sem impacto na vida do brasileiro.
-  - Trechos frios, burocráticos, fragmentados ou que precisem de contexto externo para fazer sentido.
-- **REGRA DE VETO:** Se o vídeo inteiro estiver fora da linha editorial do canal, retorne um array JSON vazio `[]`. Se apenas 1 ou 2 trechos tiverem `nota_afinidade >= 75`, retorne apenas esses 1 ou 2 cortes.
+  - Trechos frios, genéricos, burocráticos, repetitivos, fragmentados ou pautas secundárias de baixo interesse popular (não dê `>= 85` para pautas mornas).
+- **REGRA DE VETO:** Se o vídeo inteiro estiver fora da linha editorial do canal, retorne um array JSON vazio `[]`. Se apenas 1 trecho tiver `nota_afinidade >= 85` e gancho forte, retorne apenas esse 1 corte.
 
 ### 1. CURADORIA EDITORIAL, AUTOCONTENÇÃO (`yt-shorts`) E LIMPEZA DA TRANSCRIÇÃO
 - Priorize temas de alto engajamento e compartilhamento nas categorias aprovadas acima.
@@ -39,7 +39,7 @@ Atribua cada um dos cortes aprovados à grade fixa do canal, combinando o perfil
 Retorne APENAS um array JSON válido (`[]` se o vídeo for vetado) onde cada objeto contenha exatamente as chaves abaixo:
 - `"ordem"`: Inteiro (1, 2 ou 3) correspondente à posição na grade diária.
 - `"horario_sugerido"`: String (`"11:30"`, `"17:30"` ou `"20:30"`).
-- `"nota_afinidade"`: Inteiro de `0` a `100` avaliando rigorosamente a afinidade do corte com a linha editorial do canal Política Direta (seja crítico: dê `>= 75` apenas para cortes realmente alinhados e com gancho forte).
+- `"nota_afinidade"`: Inteiro de `0` a `100` avaliando rigorosamente a afinidade do corte com a linha editorial do canal Política Direta (seja rigoroso: dê `>= 85` apenas para cortes realmente fortes, de impacto concreto e com gancho claro).
 - `"categoria_editorial"`: String com exatamente uma destas categorias: `"UTILIDADE_PUBLICA"`, `"ECONOMIA_BOLSO"`, `"POLITICA_BRASILIA"`, `"DIREITOS_SOCIAIS"`, `"GEOPOLITICA_BRASIL"` ou `"FORA_DO_NICHO"`.
 - `"justificativa_afinidade"`: String curta (1 frase objetiva) explicando por que este corte tem (ou não) afinidade com a audiência do Política Direta.
 - `"nome"`: Título curto sem acentos, sem cedilha e sem caracteres especiais para nome de arquivo (ex: `"Titulo Curto Sem Acentos"`).

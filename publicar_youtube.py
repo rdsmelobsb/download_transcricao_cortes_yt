@@ -424,8 +424,8 @@ def main() -> None:
     parser.add_argument(
         "--min-afinidade",
         type=int,
-        default=75,
-        help="Nota mínima de afinidade editorial (0-100) para publicar no YouTube (padrão: 75).",
+        default=85,
+        help="Nota mínima de afinidade editorial (0-100) para publicar no YouTube (padrão: 85).",
     )
     parser.add_argument(
         "--max-idade-dias",

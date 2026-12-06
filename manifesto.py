@@ -270,3 +270,56 @@ def substituir_cortes_do_video(
         novas.append(item)
 
     return restantes + novas, sobrescritas
+
+
+def sanear_orfaos_renderizados(
+    tarefas: list[dict[str, Any]],
+    base_dir: Path = BASE_DIR,
+    output_dir: Path = OUTPUT_DIR,
+    temp_dir: Path = TEMP_DIR,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """
+    Remove registros órfãos com status 'renderizado' cujo arquivo final em
+    cortes_prontos/ e o vídeo de origem em temp/ não existem mais (e sem upload
+    no YouTube), evitando ruído e divergência no manifesto.
+    Retorna (tarefas_limpas, orfaos_removidos).
+    """
+    limpas: list[dict[str, Any]] = []
+    removidos: list[dict[str, Any]] = []
+
+    for tarefa in tarefas:
+        if tarefa.get("status") != STATUS_RENDERIZADO:
+            limpas.append(tarefa)
+            continue
+
+        if tarefa.get("youtube_video_id"):
+            limpas.append(tarefa)
+            continue
+
+        tem_midia = False
+        arquivo_final = tarefa.get("arquivo_final")
+        if arquivo_final:
+            candidato = Path(arquivo_final)
+            if not candidato.is_absolute():
+                candidato = base_dir / candidato
+            if candidato.exists():
+                tem_midia = True
+
+        tid = tarefa.get("id")
+        if not tem_midia and tid and output_dir.exists():
+            if any(p.suffix.lower() == ".mp4" for p in output_dir.glob(f"corte_{tid}_*")):
+                tem_midia = True
+
+        if tem_midia:
+            limpas.append(tarefa)
+            continue
+
+        video_orig = tarefa.get("video_path")
+        if video_orig and temp_dir.exists():
+            if (temp_dir / Path(str(video_orig)).name).exists():
+                limpas.append(tarefa)
+                continue
+
+        removidos.append(tarefa)
+
+    return limpas, removidos

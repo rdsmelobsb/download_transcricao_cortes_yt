@@ -89,6 +89,7 @@ def main() -> None:
     parser.add_argument("--modelo-whisper", default="base", help="Modelo Whisper para transcrição (padrão: base).")
     parser.add_argument("--por-dia", type=int, default=6, help="Slots por dia na grade YouTube (padrão: 6 = 08:30, 11:30, 14:30, 17:30, 20:00, 22:30).")
     parser.add_argument("--limite", type=int, default=3, help="Máximo de uploads por execução (padrão: 3 -> 2x/dia = 6 cota diária).")
+    parser.add_argument("--max-cortes", type=int, default=2, help="Máximo de cortes gerados por vídeo na curadoria IA (padrão: 2).")
     parser.add_argument("--sem-metricas", action="store_true", help="Pula a auditoria inicial de métricas.")
     parser.add_argument("--simular", action="store_true", help="Executa o upload final em modo --simular (dry-run).")
     args = parser.parse_args()
@@ -135,7 +136,7 @@ def main() -> None:
 
         _executar_etapa(
             "4/7 Curadoria IA + Validação Packaging CTR (Gemini)",
-            [py, "analisar_srt.py", "--novos"],
+            [py, "analisar_srt.py", "--novos", "--max-cortes", str(args.max_cortes)],
             log_file,
         )
 
