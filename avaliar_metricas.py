@@ -13,7 +13,7 @@ import re
 import sys
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 
@@ -30,28 +30,33 @@ PROMPTS_DIR = BASE_DIR / "prompts"
 CORTES_PRONTOS_DIR = BASE_DIR / "cortes_prontos"
 RELATORIO_MD = CORTES_PRONTOS_DIR / "relatorio_desempenho_yt.md"
 PADROES_JSON = PROMPTS_DIR / "padroes_vencedores.json"
+TOKEN_FILE = BASE_DIR / "token.json"
+SCOPES = ["https://www.googleapis.com/auth/youtube.force-ssl"]
+
+
+class _SilentYdlLogger:
+    """Logger no-op para suprimir erros repetidos do yt-dlp durante auditoria."""
+
+    def debug(self, msg: str) -> None:
+        pass
+
+    def warning(self, msg: str) -> None:
+        pass
+
+    def error(self, msg: str) -> None:
+        pass
 
 
 # =====================================================================
-# 2. COLETA DE MÉTRICAS EM PARALELO (YT-DLP)
+# 2. COLETA DE MÉTRICAS (YOUTUBE DATA API V3 + FALLBACK YT-DLP)
 # =====================================================================
 
-def extrair_metricas_video(tarefa: dict[str, Any]) -> dict[str, Any]:
-    """
-    Consulta o YouTube via yt-dlp sem baixar mídias e sem gastar cota de API.
-    Identifica se o vídeo está público, privado (agendado) ou indisponível.
-    """
+def _criar_resultado_base(tarefa: dict[str, Any], status_video: str = "desconhecido") -> dict[str, Any]:
     video_id = tarefa.get("youtube_video_id")
-    url = tarefa.get("youtube_url") or f"https://www.youtube.com/shorts/{video_id}"
-
-    ydl_opts = {
-        "quiet": True,
-        "skip_download": True,
-        "js_runtimes": {"node": {"path": None}},
-        "remote_components": ["ejs:github"],
-    }
-
-    resultado = {
+    eh_longo = tarefa.get("tipo") == "longo"
+    url_padrao = f"https://www.youtube.com/watch?v={video_id}" if eh_longo else f"https://www.youtube.com/shorts/{video_id}"
+    url = tarefa.get("youtube_url") or url_padrao
+    return {
         "id": tarefa["id"],
         "video_id": video_id,
         "url": url,
@@ -63,9 +68,149 @@ def extrair_metricas_video(tarefa: dict[str, Any]) -> dict[str, Any]:
         "views": 0,
         "likes": 0,
         "comments": 0,
-        "status_video": "desconhecido",
+        "status_video": status_video,
         "atualizado_em": manifesto.agora_iso(),
     }
+
+
+def _parsear_iso_utc_naive(dt_str: Any) -> Optional[datetime]:
+    if not dt_str:
+        return None
+    texto = str(dt_str).strip().replace(".000Z", "Z")
+    try:
+        if texto.endswith("Z"):
+            return datetime.strptime(texto, "%Y-%m-%dT%H:%M:%SZ")
+        dt = datetime.fromisoformat(texto)
+        if dt.tzinfo is not None:
+            return dt.astimezone(timezone.utc).replace(tzinfo=None)
+        return dt
+    except ValueError:
+        return None
+
+
+def esta_agendado_no_futuro(
+    tarefa: dict[str, Any],
+    agora_utc: Optional[datetime] = None,
+    agora_brt: Optional[datetime] = None,
+) -> bool:
+    """
+    Retorna True se o vídeo possui data de publicação agendada ainda no futuro
+    (evita requisições inúteis de vídeos privados no YouTube).
+    """
+    if agora_utc is None and agora_brt is None:
+        agora_brt = datetime.now()
+        agora_utc = datetime.now(timezone.utc).replace(tzinfo=None)
+    elif agora_utc is None and agora_brt is not None:
+        agora_utc = agora_brt + timedelta(hours=3)
+    elif agora_brt is None and agora_utc is not None:
+        agora_brt = agora_utc - timedelta(hours=3)
+
+    assert agora_utc is not None and agora_brt is not None
+
+    for campo in ("agendado_para_utc", "publishAt"):
+        dt_utc = _parsear_iso_utc_naive(tarefa.get(campo))
+        if dt_utc is not None:
+            return dt_utc > agora_utc
+
+    agendado_brt = tarefa.get("agendado_para_brt")
+    if agendado_brt:
+        try:
+            dt_brt = datetime.strptime(str(agendado_brt).strip(), "%Y-%m-%d %H:%M")
+            return dt_brt > agora_brt
+        except ValueError:
+            pass
+
+    return False
+
+
+def _obter_servico_youtube_silencioso():
+    """
+    Carrega token.json e renova credenciais sem nunca abrir navegador OAuth.
+    Retorna None caso o token não exista ou não possa ser renovado.
+    """
+    if not TOKEN_FILE.exists():
+        return None
+    try:
+        import googleapiclient.discovery
+        from google.auth.transport.requests import Request
+        from google.oauth2.credentials import Credentials
+
+        creds = Credentials.from_authorized_user_file(str(TOKEN_FILE), SCOPES)
+        if creds and creds.expired and creds.refresh_token:
+            creds.refresh(Request())
+            TOKEN_FILE.write_text(creds.to_json(), encoding="utf-8")
+        if not creds or not creds.valid:
+            return None
+        return googleapiclient.discovery.build("youtube", "v3", credentials=creds)
+    except Exception:
+        return None
+
+
+def consultar_metricas_youtube_api(
+    youtube,
+    tarefas_alvo: list[dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """
+    Consulta status e estatísticas de até 50 vídeos por chamada via YouTube Data API v3.
+    """
+    resultados: dict[str, dict[str, Any]] = {}
+    if not tarefas_alvo:
+        return resultados
+
+    for i in range(0, len(tarefas_alvo), 50):
+        lote = tarefas_alvo[i:i + 50]
+        ids_lote = [str(t["youtube_video_id"]) for t in lote if t.get("youtube_video_id")]
+        if not ids_lote:
+            continue
+        resp = youtube.videos().list(
+            part="statistics,status",
+            id=",".join(ids_lote),
+        ).execute()
+        por_vid = {item["id"]: item for item in resp.get("items", [])}
+
+        for t in lote:
+            vid = t.get("youtube_video_id")
+            item = por_vid.get(vid)
+            if not item:
+                resultados[t["id"]] = _criar_resultado_base(t, status_video="indisponivel")
+                continue
+
+            status_info = item.get("status") or {}
+            stats = item.get("statistics") or {}
+            priv = status_info.get("privacyStatus")
+            res = _criar_resultado_base(t)
+
+            if priv == "private":
+                res["status_video"] = "agendado"
+            else:
+                res["status_video"] = "publico"
+                res["views"] = int(stats.get("viewCount") or 0)
+                res["likes"] = int(stats.get("likeCount") or 0)
+                res["comments"] = int(stats.get("commentCount") or 0)
+            resultados[t["id"]] = res
+
+    return resultados
+
+
+def extrair_metricas_video(tarefa: dict[str, Any]) -> dict[str, Any]:
+    """
+    Consulta o YouTube via yt-dlp autenticado por cookies (fallback quando API não disponível).
+    Identifica se o vídeo está público, privado (agendado) ou indisponível.
+    """
+    resultado = _criar_resultado_base(tarefa)
+    url = resultado["url"]
+
+    ydl_opts: dict[str, Any] = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "logger": _SilentYdlLogger(),
+        "js_runtimes": {"node": {"path": None}},
+        "remote_components": ["ejs:github"],
+    }
+    cookies_file = BASE_DIR / "cookies.txt"
+    if cookies_file.exists():
+        ydl_opts["cookiefile"] = str(cookies_file)
 
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -76,8 +221,7 @@ def extrair_metricas_video(tarefa: dict[str, Any]) -> dict[str, Any]:
             resultado["status_video"] = "publico"
     except Exception as e:
         erro_msg = str(e).lower()
-        if "private video" in erro_msg:
-            # Vídeo agendado no YouTube Shorts permanece 'Private' até a data/hora programada
+        if "private video" in erro_msg or "premieres" in erro_msg:
             resultado["status_video"] = "agendado"
         elif "video unavailable" in erro_msg:
             resultado["status_video"] = "indisponivel"
@@ -92,9 +236,12 @@ def auditar_cortes_youtube(
     tarefas: list[dict[str, Any]],
     max_workers: int = 6,
     silencioso: bool = False,
+    usar_api: bool = True,
+    agora: Optional[datetime] = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """
-    Filtra os cortes com status 'publicado' no YouTube e coleta métricas em paralelo.
+    Filtra os cortes com status 'publicado' no YouTube, ignora agendados no futuro
+    (publishAt > agora) e coleta métricas via YouTube Data API v3 (com fallback yt-dlp).
     Retorna (tarefas_atualizadas, resultados_metricas).
     """
     alvos = [
@@ -107,20 +254,56 @@ def auditar_cortes_youtube(
             print("⚠️ Nenhum corte publicado no YouTube encontrado no manifesto!")
         return tarefas, []
 
-    if not silencioso:
-        print(f"📊 Auditando métricas de {len(alvos)} vídeos no YouTube Shorts (paralelo {max_workers} threads)...")
+    if agora is not None:
+        agora_brt = agora.replace(tzinfo=None)
+        agora_utc = agora_brt + timedelta(hours=3)
+    else:
+        agora_brt = datetime.now()
+        agora_utc = datetime.now(timezone.utc).replace(tzinfo=None)
+
+    alvos_futuros: list[dict[str, Any]] = []
+    alvos_consulta: list[dict[str, Any]] = []
+    for t in alvos:
+        if esta_agendado_no_futuro(t, agora_utc=agora_utc, agora_brt=agora_brt):
+            alvos_futuros.append(t)
+        else:
+            alvos_consulta.append(t)
 
     mapa_resultados: dict[str, dict[str, Any]] = {}
-    with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        futuros = {executor.submit(extrair_metricas_video, t): t["id"] for t in alvos}
-        concluidos = 0
-        for f in as_completed(futuros):
-            r = f.result()
-            mapa_resultados[r["id"]] = r
-            concluidos += 1
-            if not silencioso:
-                status_emoji = "🟢" if r["status_video"] == "publico" else "⏳" if r["status_video"] == "agendado" else "🔴"
-                print(f"  [{concluidos}/{len(alvos)}] {status_emoji} {r['id']} | {r['status_video'].upper()} | {r['views']} views | {r['title'][:45]}")
+    for t in alvos_futuros:
+        mapa_resultados[t["id"]] = _criar_resultado_base(t, status_video="agendado")
+
+    if alvos_futuros and not silencioso:
+        print(f"⏭️  Pulando {len(alvos_futuros)} vídeo(s) agendado(s) no futuro (sem consulta externa).")
+
+    pendentes_ytdlp: list[dict[str, Any]] = list(alvos_consulta)
+    if alvos_consulta and usar_api:
+        youtube = _obter_servico_youtube_silencioso()
+        if youtube is not None:
+            try:
+                if not silencioso:
+                    print(f"📊 Auditando {len(alvos_consulta)} vídeo(s) via YouTube Data API v3...")
+                api_res = consultar_metricas_youtube_api(youtube, alvos_consulta)
+                mapa_resultados.update(api_res)
+                pendentes_ytdlp = [t for t in alvos_consulta if t["id"] not in mapa_resultados]
+            except Exception as e:
+                if not silencioso:
+                    print(f"⚠️ Falha na YouTube Data API ({e}); usando fallback yt-dlp autenticado...")
+                pendentes_ytdlp = list(alvos_consulta)
+
+    if pendentes_ytdlp:
+        if not silencioso:
+            print(f"📊 Auditando métricas de {len(pendentes_ytdlp)} vídeos via yt-dlp ({max_workers} threads)...")
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futuros = {executor.submit(extrair_metricas_video, t): t["id"] for t in pendentes_ytdlp}
+            concluidos = 0
+            for f in as_completed(futuros):
+                r = f.result()
+                mapa_resultados[r["id"]] = r
+                concluidos += 1
+                if not silencioso:
+                    status_emoji = "🟢" if r["status_video"] == "publico" else "⏳" if r["status_video"] == "agendado" else "🔴"
+                    print(f"  [{concluidos}/{len(pendentes_ytdlp)}] {status_emoji} {r['id']} | {r['status_video'].upper()} | {r['views']} views | {r['title'][:45]}")
 
     # Atualiza o bloco 'metricas_yt' de cada tarefa correspondente
     for t in tarefas:
@@ -384,6 +567,11 @@ def main() -> None:
         action="store_true",
         help="Executa sem imprimir cada vídeo auditado no terminal.",
     )
+    parser.add_argument(
+        "--via-ytdlp",
+        action="store_true",
+        help="Força uso do yt-dlp com cookies em vez da YouTube Data API v3.",
+    )
 
     args = parser.parse_args()
 
@@ -399,6 +587,7 @@ def main() -> None:
         tarefas,
         max_workers=args.workers,
         silencioso=args.silencioso,
+        usar_api=not args.via_ytdlp,
     )
 
     if not resultados:
