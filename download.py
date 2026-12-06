@@ -41,7 +41,11 @@ def _opcoes_base_ydl(output_template: str) -> dict:
         "no_warnings": False,
         "js_runtimes": {"deno": {"path": None}, "node": {"path": None}},
         "remote_components": ["ejs:github"],
-        "extractor_args": {"youtubetab": {"skip": ["authcheck"]}},
+        "http_headers": {"Accept-Language": "pt-BR,pt;q=0.9"},
+        "extractor_args": {
+            "youtube": {"lang": ["pt"]},
+            "youtubetab": {"skip": ["authcheck"]},
+        },
     }
 
     if COOKIES_FILE.exists():

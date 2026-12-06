@@ -17,8 +17,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
-import google.generativeai as genai
 from dotenv import load_dotenv
+from google import genai
+from google.genai import types
 
 import gerar_thumbnail_longo
 import manifesto
@@ -30,6 +31,7 @@ BASE_DIR = Path(__file__).resolve().parent
 TEMP_DIR = BASE_DIR / "temp"
 OUTPUT_DIR = BASE_DIR / "cortes_prontos"
 ENV_FILE = BASE_DIR / ".env"
+MODELO_GEMINI_PADRAO = "gemini-2.5-flash"
 
 
 def _duracao_video_segundos(video_path: Path) -> float:
@@ -155,32 +157,52 @@ def curar_e_renderizar_longo(limite: int = 1, simular: bool = False) -> int:
     if not api_key:
         print("❌ GEMINI_API_KEY não configurada no .env.")
         return 0
-    genai.configure(api_key=api_key)
 
     tarefas = manifesto.carregar()
     videos_com_longo = {
         t.get("video_path") for t in tarefas if t.get("tipo") == "longo"
     }
 
-    candidatos = sorted(
+    originais_com_srt = sorted(
         [
             p for p in TEMP_DIR.glob("*.mp4")
             if not p.name.startswith(("corte_", "gancho_", "conteudo_", "cartela_", "norm_", "yt_upload_"))
-            and p.name not in videos_com_longo
             and p.with_suffix(".srt").exists()
         ],
         key=lambda p: p.stat().st_mtime,
         reverse=True,
     )
+    candidatos = [p for p in originais_com_srt if p.name not in videos_com_longo]
+    ja_com_longo = len(originais_com_srt) - len(candidatos)
 
+    print(
+        f"🎞️  Curadoria de longos: {len(candidatos)} candidato(s) pendente(s) com .srt em temp/ "
+        f"(já possuem longo: {ja_com_longo})."
+    )
+    if not candidatos:
+        print(
+            "ℹ️  Curadoria de longos: nenhum vídeo original elegível encontrado em temp/ "
+            "(sem .mp4+.srt pendentes ou todos já possuem vídeo longo)."
+        )
+        return 0
+
+    client = genai.Client(api_key=api_key)
     gerados = 0
+    avaliados = 0
+    pulados_duracao = 0
     for video_path in candidatos:
         if gerados >= limite:
             break
         dur_total = _duracao_video_segundos(video_path)
         if dur_total < 600:  # Precisa de pelo menos 10 min para gerar um longo de 8-15 min
+            pulados_duracao += 1
+            print(
+                f"⏭️  Pulando '{video_path.name}': duração ({int(dur_total)}s / {dur_total/60:.1f} min) "
+                "inferior ao mínimo de 10 min (600s)."
+            )
             continue
 
+        avaliados += 1
         srt_path = video_path.with_suffix(".srt")
         vid_id = _extrair_video_id(video_path.name)
         print(f"🔎 Analisando candidato a vídeo longo: {video_path.name} ({int(dur_total/60)} min)")
@@ -213,9 +235,16 @@ TRANSCRIÇÃO:
 {srt_resumo}
 """
         try:
-            model = genai.GenerativeModel("gemini-2.5-flash")
-            resp = model.generate_content(prompt)
-            raw = resp.text.strip()
+            print(f"🤖 Consultando Gemini ({MODELO_GEMINI_PADRAO} via google.genai) para '{video_path.name}'...")
+            resp = client.models.generate_content(
+                model=MODELO_GEMINI_PADRAO,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    temperature=0.3,
+                    response_mime_type="application/json",
+                ),
+            )
+            raw = (resp.text or "").strip()
             raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.MULTILINE).strip()
             dados = json.loads(raw)
 
@@ -305,8 +334,12 @@ TRANSCRIÇÃO:
             print(f"✅ Longo [{nova_tarefa['id']}] salvo no manifesto!")
             gerados += 1
         except Exception as e:
-            print(f"⚠️ Erro ao processar longo de {video_path.name}: {e}")
+            print(f"⚠️ Erro ao processar longo de {video_path.name}: {type(e).__name__}: {e}")
 
+    print(
+        f"🏁 Curadoria de longos concluída: {gerados} vídeo(s) longo(s) gerado(s) "
+        f"(avaliados: {avaliados}, pulados por duração <10m: {pulados_duracao})."
+    )
     return gerados
 
 

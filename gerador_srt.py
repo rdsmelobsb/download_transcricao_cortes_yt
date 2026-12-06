@@ -18,10 +18,19 @@ PREFIXOS_IGNORADOS: tuple[str, ...] = (
 )
 
 # Modelos conhecidos do Whisper (permite rodar: python gerador_srt.py small)
+MODELO_PADRAO = "small"
 MODELOS_WHISPER = {
     "tiny", "base", "small", "medium",
-    "large", "large-v1", "large-v2", "large-v3", "turbo"
+    "large", "large-v1", "large-v2", "large-v3", "large-v3-turbo", "turbo"
 }
+
+
+def _gpu_cuda_disponivel() -> bool:
+    try:
+        import torch
+        return bool(torch.cuda.is_available())
+    except Exception:
+        return False
 
 
 def format_timestamp(seconds: float) -> str:
@@ -82,6 +91,8 @@ def salvar_srt(segments, destino: Path) -> None:
 def transcrever_video(modelo, video: Path, modelo_nome: str, indice: int = 1, total: int = 1) -> None:
     """Executa a transcrição de um único vídeo com o modelo já carregado."""
     srt_saida = video.with_suffix(".srt")
+    usar_fp16 = _gpu_cuda_disponivel()
+    disp_label = "GPU CUDA (fp16)" if usar_fp16 else "CPU (fp32)"
 
     # ---- Banner ---------------------------------------------------------------
     print("=" * 60)
@@ -90,7 +101,7 @@ def transcrever_video(modelo, video: Path, modelo_nome: str, indice: int = 1, to
     print(f"🎬 Vídeo   : {video.name}")
     print(f"📂 Pasta   : {video.parent}")
     print(f"📝 Saída   : {srt_saida.name}")
-    print(f"🤖 Modelo  : {modelo_nome}")
+    print(f"🤖 Modelo  : {modelo_nome} | {disp_label}")
     print("=" * 60)
 
     # ---- Transcrever ----------------------------------------------------------
@@ -101,7 +112,7 @@ def transcrever_video(modelo, video: Path, modelo_nome: str, indice: int = 1, to
         language="pt",
         task="transcribe",
         verbose=True,   # mostra cada segmento transcrito em tempo real
-        fp16=False,     # evita warning em CPU
+        fp16=usar_fp16,
     )
     duracao = time.time() - t0
     print(f"\n✅ Transcrição concluída em {duracao:.1f}s")
@@ -135,7 +146,7 @@ def main() -> None:
 
     # ---- 1) Localizar vídeo(s) e definir modelo -------------------------------
     videos_para_processar: list[Path] = []
-    modelo_nome = "base"
+    modelo_nome = MODELO_PADRAO
 
     if len(sys.argv) > 1 and sys.argv[1].lower() not in MODELOS_WHISPER:
         video = resolver_video_argumento(sys.argv[1], pasta_script)

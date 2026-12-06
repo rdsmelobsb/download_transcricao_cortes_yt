@@ -1,7 +1,10 @@
+import io
 import json
 import os
 import tempfile
 import unittest
+import warnings
+from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -108,7 +111,13 @@ class TestCuradoriaLongosOtimizacao(unittest.TestCase):
             "hashtags": "#PolíticaDireta #Senado #Economia #Juros #Brasil",
         }
         fake_resp = SimpleNamespace(text=json.dumps(payload, ensure_ascii=False))
-        fake_model = SimpleNamespace(generate_content=lambda prompt: fake_resp)
+        chamadas_api = []
+
+        def fake_generate_content(**kwargs):
+            chamadas_api.append(kwargs)
+            return fake_resp
+
+        fake_client = SimpleNamespace(models=SimpleNamespace(generate_content=fake_generate_content))
         salvos = []
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -118,26 +127,35 @@ class TestCuradoriaLongosOtimizacao(unittest.TestCase):
             vid.write_bytes(b"0")
             srt.write_text("1\n00:10:00,000 --> 00:10:05,000\nDebate.\n", encoding="utf-8")
 
-            with patch.object(curadoria_longos, "TEMP_DIR", tmp), \
-                 patch.object(curadoria_longos, "OUTPUT_DIR", tmp / "out"), \
-                 patch.object(curadoria_longos, "_duracao_video_segundos", return_value=1500.0), \
-                 patch.object(curadoria_longos.manifesto, "carregar", return_value=[]), \
-                 patch.object(curadoria_longos.manifesto, "salvar", side_effect=lambda x: salvos.append(list(x))), \
-                 patch.object(curadoria_longos.genai, "GenerativeModel", return_value=fake_model), \
-                 patch.object(
-                     curadoria_longos.render_longo,
-                     "renderizar_video_longo_com_metadados",
-                     return_value={
-                         "video_path": tmp / "out" / "longo_abc12345678_auto.mp4",
-                         "offset_conteudo_seg": 28.0,
-                         "duracao_total_seg": 628.0,
-                     },
-                 ), \
-                 patch.object(curadoria_longos.gerar_thumbnail_longo, "gerar_thumbnail_longo", return_value=tmp / "out" / "thumb.jpg"), \
-                 patch.dict(os.environ, {"GEMINI_API_KEY": "fake-key"}):
+            buf = io.StringIO()
+            with (
+                redirect_stdout(buf),
+                patch.object(curadoria_longos, "TEMP_DIR", tmp),
+                patch.object(curadoria_longos, "OUTPUT_DIR", tmp / "out"),
+                patch.object(curadoria_longos, "_duracao_video_segundos", return_value=1500.0),
+                patch.object(curadoria_longos.manifesto, "carregar", return_value=[]),
+                patch.object(curadoria_longos.manifesto, "salvar", side_effect=lambda x: salvos.append(list(x))),
+                patch.object(curadoria_longos.genai, "Client", return_value=fake_client),
+                patch.object(
+                    curadoria_longos.render_longo,
+                    "renderizar_video_longo_com_metadados",
+                    return_value={
+                        "video_path": tmp / "out" / "longo_abc12345678_auto.mp4",
+                        "offset_conteudo_seg": 28.0,
+                        "duracao_total_seg": 628.0,
+                    },
+                ),
+                patch.object(curadoria_longos.gerar_thumbnail_longo, "gerar_thumbnail_longo", return_value=tmp / "out" / "thumb.jpg"),
+                patch.dict(os.environ, {"GEMINI_API_KEY": "fake-key"}),
+            ):
                 gerados = curadoria_longos.curar_e_renderizar_longo(limite=1, simular=False)
 
+        out_txt = buf.getvalue()
         self.assertEqual(gerados, 1)
+        self.assertEqual(len(chamadas_api), 1)
+        self.assertEqual(chamadas_api[0]["model"], curadoria_longos.MODELO_GEMINI_PADRAO)
+        self.assertIn("google.genai", out_txt)
+        self.assertIn("Curadoria de longos concluída", out_txt)
         self.assertEqual(len(salvos), 1)
         tarefa = salvos[0][0]
         self.assertTrue(tarefa["capitulos_validos"])
@@ -148,6 +166,47 @@ class TestCuradoriaLongosOtimizacao(unittest.TestCase):
         self.assertIn("seo_score", tarefa)
         self.assertIn("tags_seo", tarefa)
         self.assertIn("resumo_topo_seo", tarefa)
+
+    def test_sem_future_warning_e_logs_explicitos_sem_candidatos_e_duracao_curta(self):
+        with warnings.catch_warnings(record=True) as captured:
+            warnings.simplefilter("always", FutureWarning)
+            import importlib
+            importlib.reload(curadoria_longos)
+
+        dep_warnings = [w for w in captured if "generativeai" in str(w.message).lower()]
+        self.assertEqual(dep_warnings, [])
+
+        # Caso 1: pasta temp vazia -> log explícito
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            buf = io.StringIO()
+            with (
+                redirect_stdout(buf),
+                patch.object(curadoria_longos, "TEMP_DIR", tmp),
+                patch.object(curadoria_longos.manifesto, "carregar", return_value=[]),
+                patch.dict(os.environ, {"GEMINI_API_KEY": "fake-key"}),
+            ):
+                gerados = curadoria_longos.curar_e_renderizar_longo(limite=1, simular=True)
+            self.assertEqual(gerados, 0)
+            self.assertIn("nenhum vídeo original elegível", buf.getvalue().lower())
+
+        # Caso 2: candidato com duração < 600s -> log explícito
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            (tmp / "20261205_curto123456_clip.mp4").write_bytes(b"0")
+            (tmp / "20261205_curto123456_clip.srt").write_text("1\n00:00:00,000 --> 00:00:05,000\nOi\n", encoding="utf-8")
+            buf = io.StringIO()
+            with (
+                redirect_stdout(buf),
+                patch.object(curadoria_longos, "TEMP_DIR", tmp),
+                patch.object(curadoria_longos, "_duracao_video_segundos", return_value=240.0),
+                patch.object(curadoria_longos.manifesto, "carregar", return_value=[]),
+                patch.dict(os.environ, {"GEMINI_API_KEY": "fake-key"}),
+            ):
+                gerados = curadoria_longos.curar_e_renderizar_longo(limite=1, simular=True)
+            self.assertEqual(gerados, 0)
+            self.assertIn("inferior ao mínimo de 10 min", buf.getvalue().lower())
+            self.assertIn("curadoria de longos concluída", buf.getvalue().lower())
 
 
 if __name__ == "__main__":

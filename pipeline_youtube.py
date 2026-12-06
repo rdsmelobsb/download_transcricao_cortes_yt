@@ -86,7 +86,7 @@ def _executar_etapa(nome: str, cmd: list[str], log_file: Path, obrigatoria: bool
 def main() -> None:
     parser = argparse.ArgumentParser(description="Pipeline diário automatizado do YouTube Shorts.")
     parser.add_argument("--modo", default="5", help="Modo de corte FFmpeg (padrão: 5 = vertical_tela_cheia).")
-    parser.add_argument("--modelo-whisper", default="base", help="Modelo Whisper para transcrição (padrão: base).")
+    parser.add_argument("--modelo-whisper", default="small", help="Modelo Whisper para transcrição (padrão: small).")
     parser.add_argument("--por-dia", type=int, default=6, help="Slots por dia na grade YouTube (padrão: 6 = 08:30, 11:30, 14:30, 17:30, 20:00, 22:30).")
     parser.add_argument("--limite", type=int, default=3, help="Máximo de uploads por execução (padrão: 3 -> 2x/dia = 6 cota diária).")
     parser.add_argument("--max-cortes", type=int, default=2, help="Máximo de cortes gerados por vídeo na curadoria IA (padrão: 2).")
