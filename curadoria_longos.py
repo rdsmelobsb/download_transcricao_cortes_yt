@@ -32,6 +32,15 @@ TEMP_DIR = BASE_DIR / "temp"
 OUTPUT_DIR = BASE_DIR / "cortes_prontos"
 ENV_FILE = BASE_DIR / ".env"
 MODELO_GEMINI_PADRAO = "gemini-2.5-flash"
+NOTA_AFINIDADE_MINIMA = 85
+CATEGORIAS_EDITORIAIS_VALIDAS = {
+    "UTILIDADE_PUBLICA",
+    "ECONOMIA_BOLSO",
+    "POLITICA_BRASILIA",
+    "DIREITOS_SOCIAIS",
+    "GEOPOLITICA_BRASIL",
+    "FORA_DO_NICHO",
+}
 
 
 def _duracao_video_segundos(video_path: Path) -> float:
@@ -151,7 +160,66 @@ def selecionar_metadados_longo(dados_gemini: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def curar_e_renderizar_longo(limite: int = 1, simular: bool = False) -> int:
+def video_descartado_no_manifesto(
+    video_name: str,
+    tarefas: list[dict[str, Any]],
+) -> bool:
+    """Retorna True se o vídeo teve cortes avaliados na Etapa 4 e TODOS foram descartados."""
+    chave = manifesto.chave_video(video_name)
+    cortes_video = [
+        t for t in tarefas
+        if t.get("tipo") != "longo"
+        and manifesto.chave_video(str(t.get("video_path") or "")) == chave
+    ]
+    return bool(cortes_video) and all(
+        t.get("status") == manifesto.STATUS_DESCARTADO for t in cortes_video
+    )
+
+
+def avaliar_afinidade_longo(
+    dados_gemini: dict[str, Any],
+    min_afinidade: int = NOTA_AFINIDADE_MINIMA,
+) -> dict[str, Any]:
+    """Valida o portão editorial de vídeos longos em modo fail-closed."""
+    vetado_raw = dados_gemini.get("vetado", False)
+    if isinstance(vetado_raw, str):
+        vetado_flag = vetado_raw.strip().lower() in {"true", "1", "sim", "yes"}
+    else:
+        vetado_flag = bool(vetado_raw)
+
+    nota_raw = dados_gemini.get("nota_afinidade")
+    if nota_raw is None or isinstance(nota_raw, bool):
+        nota_afin = 0
+    else:
+        try:
+            nota_afin = max(0, min(100, int(round(float(nota_raw)))))
+        except (TypeError, ValueError):
+            nota_afin = 0
+
+    categoria = str(dados_gemini.get("categoria_editorial") or "").strip().upper()
+    if categoria not in CATEGORIAS_EDITORIAIS_VALIDAS:
+        categoria = "FORA_DO_NICHO"
+
+    justificativa = str(dados_gemini.get("justificativa_afinidade") or "").strip()
+    aprovado = (
+        not vetado_flag
+        and nota_afin >= min_afinidade
+        and categoria != "FORA_DO_NICHO"
+    )
+    return {
+        "aprovado": aprovado,
+        "vetado": vetado_flag,
+        "nota_afinidade": nota_afin,
+        "categoria_editorial": categoria,
+        "justificativa_afinidade": justificativa,
+    }
+
+
+def curar_e_renderizar_longo(
+    limite: int = 1,
+    simular: bool = False,
+    min_afinidade: int = NOTA_AFINIDADE_MINIMA,
+) -> int:
     load_dotenv(ENV_FILE)
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key:
@@ -159,6 +227,7 @@ def curar_e_renderizar_longo(limite: int = 1, simular: bool = False) -> int:
         return 0
 
     tarefas = manifesto.carregar()
+    vetados = manifesto.carregar_videos_vetados()
     videos_com_longo = {
         t.get("video_path") for t in tarefas if t.get("tipo") == "longo"
     }
@@ -172,17 +241,34 @@ def curar_e_renderizar_longo(limite: int = 1, simular: bool = False) -> int:
         key=lambda p: p.stat().st_mtime,
         reverse=True,
     )
-    candidatos = [p for p in originais_com_srt if p.name not in videos_com_longo]
-    ja_com_longo = len(originais_com_srt) - len(candidatos)
+    candidatos_sem_longo = [p for p in originais_com_srt if p.name not in videos_com_longo]
+    ja_com_longo = len(originais_com_srt) - len(candidatos_sem_longo)
+
+    candidatos: list[Path] = []
+    pulados_vetados = 0
+    for p in candidatos_sem_longo:
+        chave = manifesto.chave_video(p.name)
+        if chave in vetados:
+            pulados_vetados += 1
+            motivo_veto = vetados[chave].get("motivo") or "vetado anteriormente"
+            print(f"🚫 Pulando '{p.name}': vídeo vetado na curadoria ({motivo_veto}).")
+            continue
+        if video_descartado_no_manifesto(p.name, tarefas):
+            pulados_vetados += 1
+            print(
+                f"🚫 Pulando '{p.name}': todos os cortes da Etapa 4 foram descartados por baixa afinidade."
+            )
+            continue
+        candidatos.append(p)
 
     print(
         f"🎞️  Curadoria de longos: {len(candidatos)} candidato(s) pendente(s) com .srt em temp/ "
-        f"(já possuem longo: {ja_com_longo})."
+        f"(já possuem longo: {ja_com_longo}, vetados: {pulados_vetados})."
     )
     if not candidatos:
         print(
             "ℹ️  Curadoria de longos: nenhum vídeo original elegível encontrado em temp/ "
-            "(sem .mp4+.srt pendentes ou todos já possuem vídeo longo)."
+            "(sem .mp4+.srt pendentes ou todos já possuem vídeo longo / foram vetados)."
         )
         return 0
 
@@ -190,6 +276,7 @@ def curar_e_renderizar_longo(limite: int = 1, simular: bool = False) -> int:
     gerados = 0
     avaliados = 0
     pulados_duracao = 0
+    vetados_editorial = 0
     for video_path in candidatos:
         if gerados >= limite:
             break
@@ -210,9 +297,19 @@ def curar_e_renderizar_longo(limite: int = 1, simular: bool = False) -> int:
         srt_resumo = _resumir_srt_para_gemini(srt_path)
         prompt = f"""
 Você é o editor-chefe do canal Política Direta (YouTube 16:9).
-Analise a transcrição abaixo do vídeo '{video_path.name}' (duração total {int(dur_total)}s) e escolha O MELHOR bloco contínuo de **8 a 15 minutos** (entre 480s e 900s) sobre política nacional, economia real ou declarações fortes.
+Analise a transcrição abaixo do vídeo '{video_path.name}' (duração total {int(dur_total)}s).
 
-Retorne APENAS um JSON válido (sem markdown) com estas chaves exatas:
+### PORTÃO DE AFINIDADE EDITORIAL (PODER DE VETO — POLÍTICA DIRETA)
+O canal Política Direta tem público focado em **política nacional, economia real, bolso do cidadão, direitos sociais e decisões de Brasília**. Você TEM PODER DE VETO: **NUNCA aprove um vídeo longo fora da linha editorial do canal**.
+- **APROVAR (`nota_afinidade` >= {min_afinidade}):** impacto direto no bolso do cidadão (salário, impostos, INSS, programas sociais, juros, inflação), embates e decisões relevantes em Brasília (Planalto, Congresso, Câmara, Senado, STF), direitos sociais/trabalhistas ou geopolítica com impacto concreto no Brasil.
+- **VETAR (`vetado`: true e `nota_afinidade` < {min_afinidade}):** cultura, livros, literatura, poesia, romance, música, coral, orquestra, cinema, teatro, novelas, esportes, culinária, turismo, homenagens cerimoniais, sessões solenes ou pautas mornas/burocráticas sem impacto prático no brasileiro.
+
+Se o vídeo não atingir `nota_afinidade >= {min_afinidade}` ou for `"FORA_DO_NICHO"`, retorne APENAS um JSON válido com `"vetado": true`, `"nota_afinidade"`, `"categoria_editorial"` e `"justificativa_afinidade"`.
+Caso aprovado, escolha O MELHOR bloco contínuo de **8 a 15 minutos** (entre 480s e 900s) e retorne APENAS um JSON válido (sem markdown) com estas chaves exatas:
+- "vetado": boolean (`false` quando aprovado, `true` quando vetado)
+- "nota_afinidade": inteiro de 0 a 100 avaliando rigorosamente a afinidade com o canal Política Direta
+- "categoria_editorial": exatamente uma de `"UTILIDADE_PUBLICA"`, `"ECONOMIA_BOLSO"`, `"POLITICA_BRASILIA"`, `"DIREITOS_SOCIAIS"`, `"GEOPOLITICA_BRASIL"` ou `"FORA_DO_NICHO"`
+- "justificativa_afinidade": 1 frase objetiva explicando o motivo da aprovação ou veto
 - "start_hhmmss": string "HH:MM:SS" do início do bloco
 - "end_hhmmss": string "HH:MM:SS" do fim do bloco
 - "opcoes_packaging": array com 3 variações complementares de embalagem, cada uma com:
@@ -248,6 +345,28 @@ TRANSCRIÇÃO:
             raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.MULTILINE).strip()
             dados = json.loads(raw)
 
+            aval_editorial = avaliar_afinidade_longo(dados, min_afinidade=min_afinidade)
+            if not aval_editorial["aprovado"]:
+                motivo_veto = (
+                    aval_editorial["justificativa_afinidade"]
+                    or f"Reprovado na curadoria de longos (afinidade {aval_editorial['nota_afinidade']}/100 | {aval_editorial['categoria_editorial']})."
+                )
+                print(
+                    f"🚫 Vídeo longo vetado pela curadoria editorial '{video_path.name}' "
+                    f"(afinidade {aval_editorial['nota_afinidade']}/100 | {aval_editorial['categoria_editorial']}): "
+                    f"{motivo_veto}"
+                )
+                if not simular:
+                    manifesto.registrar_video_vetado(
+                        video_path.name,
+                        motivo=motivo_veto,
+                        origem="curadoria_longos",
+                        nota_afinidade=aval_editorial["nota_afinidade"],
+                        categoria_editorial=aval_editorial["categoria_editorial"],
+                    )
+                vetados_editorial += 1
+                continue
+
             ini_s = _hhmmss_para_seg(dados["start_hhmmss"])
             fim_s = _hhmmss_para_seg(dados["end_hhmmss"])
             if fim_s - ini_s < 420 or fim_s > dur_total:
@@ -265,6 +384,7 @@ TRANSCRIÇÃO:
                 )
                 print(
                     f"🧪 [SIMULAÇÃO] Longo planejado: {meta['title']} ({int((fim_s-ini_s)/60)} min) "
+                    f"| Afin: {aval_editorial['nota_afinidade']}/100 ({aval_editorial['categoria_editorial']}) "
                     f"| Pack: {meta['packaging_score']} | Hook: {meta['hook_score']} | SEO: {meta['seo_score']} "
                     f"| Capítulos: {len(cap_sim['capitulos'])}"
                 )
@@ -324,8 +444,9 @@ TRANSCRIÇÃO:
                 "arquivo_final": f"cortes_prontos/{video_out.name}",
                 "thumbnail_path": f"cortes_prontos/{thumb_out.name}",
                 "modo": "16x9_longo",
-                "nota_afinidade": 95,
-                "categoria_editorial": "POLITICA_BRASILIA",
+                "nota_afinidade": aval_editorial["nota_afinidade"],
+                "categoria_editorial": aval_editorial["categoria_editorial"],
+                "justificativa_afinidade": aval_editorial["justificativa_afinidade"],
                 "criado_em": datetime.now().isoformat(timespec="seconds"),
             }
             tarefas_atuais = manifesto.carregar()
@@ -338,7 +459,7 @@ TRANSCRIÇÃO:
 
     print(
         f"🏁 Curadoria de longos concluída: {gerados} vídeo(s) longo(s) gerado(s) "
-        f"(avaliados: {avaliados}, pulados por duração <10m: {pulados_duracao})."
+        f"(avaliados: {avaliados}, vetados: {vetados_editorial}, pulados por veto anterior: {pulados_vetados}, pulados por duração <10m: {pulados_duracao})."
     )
     return gerados
 
@@ -347,5 +468,15 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Curadoria e renderização automática de vídeos longos.")
     parser.add_argument("--limite", type=int, default=1, help="Máximo de vídeos longos para gerar por execução.")
     parser.add_argument("--simular", action="store_true", help="Apenas simula a curadoria sem renderizar.")
+    parser.add_argument(
+        "--min-afinidade",
+        type=int,
+        default=NOTA_AFINIDADE_MINIMA,
+        help=f"Nota mínima de afinidade editorial (0-100) para aprovar vídeo longo (padrão: {NOTA_AFINIDADE_MINIMA}).",
+    )
     args = parser.parse_args()
-    curar_e_renderizar_longo(limite=args.limite, simular=args.simular)
+    curar_e_renderizar_longo(
+        limite=args.limite,
+        simular=args.simular,
+        min_afinidade=args.min_afinidade,
+    )
