@@ -341,6 +341,102 @@ def fazer_upload_corte(
     return video_id
 
 
+def remover_video_youtube(
+    youtube_video_id: str,
+    motivo: str = "fora_do_nicho_editorial",
+    simular: bool = False,
+    youtube_service: Any = None,
+    registrar_veto: bool = True,
+) -> dict[str, Any]:
+    """
+    Exclui um vídeo enviado ao YouTube via Data API v3, saneia o manifesto
+    liberando seu slot agendado e registra o vídeo de origem em videos_vetados.json.
+    """
+    tarefas = manifesto.carregar()
+    alvos = [t for t in tarefas if t.get("youtube_video_id") == youtube_video_id]
+
+    resultado: dict[str, Any] = {
+        "video_id": youtube_video_id,
+        "api_removido": False,
+        "ja_inexistente_api": False,
+        "tarefas_atualizadas": [t["id"] for t in alvos if t.get("id")],
+        "slots_liberados": [
+            t.get("agendado_para_brt") for t in alvos if t.get("agendado_para_brt")
+        ],
+        "videos_vetados": [],
+        "simulado": simular,
+    }
+
+    if simular:
+        origens = sorted({str(t.get("video_path")) for t in alvos if t.get("video_path")})
+        print(f"🧪 [SIMULAÇÃO] Remoção do vídeo YouTube '{youtube_video_id}' ({motivo}):")
+        print(f"   • Tarefas no manifesto: {resultado['tarefas_atualizadas'] or ['nenhuma']}")
+        print(f"   • Slots liberados     : {resultado['slots_liberados'] or ['nenhum']}")
+        print(f"   • Origens a vetar     : {origens or ['nenhuma']}")
+        return resultado
+
+    youtube = youtube_service if youtube_service is not None else obter_servico_youtube()
+    try:
+        youtube.videos().delete(id=youtube_video_id).execute()
+        resultado["api_removido"] = True
+    except googleapiclient.errors.HttpError as e:
+        status_http = getattr(getattr(e, "resp", None), "status", None)
+        if status_http == 404 or "videoNotFound" in str(e):
+            print(
+                f"ℹ️  Vídeo '{youtube_video_id}' já não existe no YouTube (404); "
+                "saneando manifesto local e registrando veto."
+            )
+            resultado["ja_inexistente_api"] = True
+        else:
+            raise
+
+    removido_em = manifesto.agora_iso()
+    updates: dict[str, dict[str, Any]] = {}
+    for t in alvos:
+        tid = t.get("id")
+        if tid:
+            updates[str(tid)] = {
+                "status": manifesto.STATUS_DESCARTADO,
+                "agendado_para_brt": None,
+                "agendado_para_utc": None,
+                "youtube_video_id": None,
+                "youtube_url": None,
+                "youtube_video_id_removido": youtube_video_id,
+                "removido_youtube_em": removido_em,
+                "motivo_remocao_youtube": motivo,
+            }
+    if updates:
+        manifesto.atualizar_campos(updates)
+
+    if registrar_veto:
+        vistos_veto: set[str] = set()
+        for t in alvos:
+            vp = t.get("video_path")
+            if not vp:
+                continue
+            chave = manifesto.chave_video(str(vp))
+            if chave in vistos_veto:
+                continue
+            vistos_veto.add(chave)
+            manifesto.registrar_video_vetado(
+                str(vp),
+                motivo=f"Vídeo removido do YouTube ({youtube_video_id}): {motivo}",
+                origem="publicar_youtube",
+                nota_afinidade=0,
+                categoria_editorial="FORA_DO_NICHO",
+            )
+            resultado["videos_vetados"].append(chave)
+
+    acao_api = "já inexistente na API (404)" if resultado["ja_inexistente_api"] else "excluído no YouTube"
+    print(f"🗑️  Vídeo '{youtube_video_id}' {acao_api}.")
+    print(
+        f"   • Tarefas saneadas: {resultado['tarefas_atualizadas'] or ['nenhuma']} | "
+        f"Slots liberados: {resultado['slots_liberados'] or ['nenhum']} | "
+        f"Vetos: {resultado['videos_vetados'] or ['nenhum']}"
+    )
+    return resultado
+
+
 # =====================================================================
 # 5. FLUXO PRINCIPAL
 # =====================================================================
@@ -433,6 +529,18 @@ def main() -> None:
         default=5,
         help="Expira cortes renderizados mais antigos que N dias para não perder timing (padrão: 5; 0 desativa).",
     )
+    parser.add_argument(
+        "--remover-video",
+        type=str,
+        default=None,
+        help="Remove um vídeo (por YouTube video ID) via API, libera o slot no manifesto e registra veto.",
+    )
+    parser.add_argument(
+        "--motivo-remocao",
+        type=str,
+        default="fora_do_nicho_editorial",
+        help="Motivo registrado ao remover um vídeo com --remover-video.",
+    )
 
     args = parser.parse_args()
 
@@ -445,6 +553,14 @@ def main() -> None:
 
     if args.agenda:
         agendador.imprimir_agenda_atual(tarefas)
+        sys.exit(0)
+
+    if args.remover_video:
+        remover_video_youtube(
+            youtube_video_id=args.remover_video.strip(),
+            motivo=args.motivo_remocao,
+            simular=args.simular,
+        )
         sys.exit(0)
 
     # Valida grade de horários antes de qualquer ação
