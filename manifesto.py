@@ -32,6 +32,7 @@ TEMP_DIR = BASE_DIR / "temp"
 OUTPUT_DIR = BASE_DIR / "cortes_prontos"
 MANIFESTO_FILE = TEMP_DIR / "tarefas_corte.json"
 MANIFESTO_LEGADO_FILE = TEMP_DIR / "tarefas_corte.legacy.json"
+VIDEOS_VETADOS_FILE = TEMP_DIR / "videos_vetados.json"
 
 STATUS_PENDENTE = "pendente"
 STATUS_RENDERIZADO = "renderizado"
@@ -210,6 +211,85 @@ def carregar() -> list[dict[str, Any]]:
             f"(backup: {MANIFESTO_LEGADO_FILE.name})."
         )
     return dados
+
+
+def _resolver_arquivo_vetados(vetados_file: Optional[Path]) -> Path:
+    return vetados_file if vetados_file is not None else VIDEOS_VETADOS_FILE
+
+
+def carregar_videos_vetados(vetados_file: Optional[Path] = None) -> dict[str, dict[str, Any]]:
+    """Carrega o registro de vídeos vetados pela curadoria editorial."""
+    alvo = _resolver_arquivo_vetados(vetados_file)
+    if not alvo.exists():
+        return {}
+    conteudo = alvo.read_text(encoding="utf-8").strip()
+    if not conteudo:
+        return {}
+    dados = json.loads(conteudo)
+    if not isinstance(dados, dict):
+        raise ValueError(f"'{alvo.name}' deve conter um objeto JSON mapeando video_id -> veto.")
+    return dados
+
+
+def salvar_videos_vetados(
+    vetados: dict[str, dict[str, Any]],
+    vetados_file: Optional[Path] = None,
+) -> None:
+    """Grava o registro de vídeos vetados de forma atômica em UTF-8."""
+    alvo = _resolver_arquivo_vetados(vetados_file)
+    alvo.parent.mkdir(parents=True, exist_ok=True)
+    tmp = alvo.with_suffix(".json.tmp")
+    tmp.write_text(
+        json.dumps(vetados, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    os.replace(tmp, alvo)
+
+
+def registrar_video_vetado(
+    video_path: str,
+    motivo: str,
+    origem: str = "analisar_srt",
+    nota_afinidade: Optional[int] = None,
+    categoria_editorial: Optional[str] = None,
+    vetados_file: Optional[Path] = None,
+) -> dict[str, Any]:
+    """Registra (ou atualiza) um vídeo vetado pela curadoria usando sua chave estável."""
+    chave = chave_video(video_path)
+    vetados = carregar_videos_vetados(vetados_file=vetados_file)
+    registro: dict[str, Any] = {
+        "video_id": chave,
+        "video_path": Path(video_path).name,
+        "motivo": motivo,
+        "origem": origem,
+        "nota_afinidade": nota_afinidade,
+        "categoria_editorial": categoria_editorial,
+        "vetado_em": agora_iso(),
+    }
+    vetados[chave] = registro
+    salvar_videos_vetados(vetados, vetados_file=vetados_file)
+    return registro
+
+
+def remover_video_vetado(video_path: str, vetados_file: Optional[Path] = None) -> bool:
+    """Remove o veto de um vídeo caso uma reanálise passe a aprová-lo."""
+    chave = chave_video(video_path)
+    vetados = carregar_videos_vetados(vetados_file=vetados_file)
+    if chave not in vetados:
+        return False
+    del vetados[chave]
+    salvar_videos_vetados(vetados, vetados_file=vetados_file)
+    return True
+
+
+def video_esta_vetado(
+    video_path: str,
+    vetados_file: Optional[Path] = None,
+) -> Optional[dict[str, Any]]:
+    """Retorna os metadados de veto se o vídeo estiver vetado, ou None."""
+    chave = chave_video(video_path)
+    vetados = carregar_videos_vetados(vetados_file=vetados_file)
+    return vetados.get(chave)
 
 
 # =====================================================================

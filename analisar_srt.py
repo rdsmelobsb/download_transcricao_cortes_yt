@@ -315,6 +315,55 @@ def analisar_srt_com_gemini(
     return cortes_normalizados
 
 
+def atualizar_veto_editorial_video(
+    video_path: str,
+    cortes_gerados: list[dict[str, Any]],
+    min_afinidade: int = NOTA_AFINIDADE_MINIMA,
+) -> bool:
+    """
+    Sincroniza temp/videos_vetados.json após a análise editorial de um vídeo.
+    Retorna True se o vídeo ficou integralmente vetado (0 cortes aprovados).
+    """
+    if not cortes_gerados:
+        manifesto.registrar_video_vetado(
+            video_path,
+            motivo="Vídeo vetado integralmente pela curadoria editorial (sem afinidade com o canal Política Direta).",
+            origem="analisar_srt",
+            nota_afinidade=0,
+            categoria_editorial="FORA_DO_NICHO",
+        )
+        return True
+
+    aprovados = [c for c in cortes_gerados if c.get("status") == manifesto.STATUS_PENDENTE]
+    if aprovados:
+        manifesto.remover_video_vetado(video_path)
+        return False
+
+    maior_nota = max((int(c.get("nota_afinidade", 0)) for c in cortes_gerados), default=0)
+    categorias = {
+        str(c.get("categoria_editorial") or "").strip().upper()
+        for c in cortes_gerados
+        if c.get("categoria_editorial")
+    }
+    categoria = (
+        "FORA_DO_NICHO"
+        if categorias == {"FORA_DO_NICHO"}
+        else str(cortes_gerados[0].get("categoria_editorial") or "FORA_DO_NICHO")
+    )
+    justificativa = (
+        str(cortes_gerados[0].get("justificativa_afinidade") or "").strip()
+        or f"Todos os cortes ficaram abaixo da afinidade mínima editorial ({min_afinidade}/100)."
+    )
+    manifesto.registrar_video_vetado(
+        video_path,
+        motivo=justificativa,
+        origem="analisar_srt",
+        nota_afinidade=maior_nota,
+        categoria_editorial=categoria,
+    )
+    return True
+
+
 # =====================================================================
 # 4. MANIFESTO (temp/tarefas_corte.json) E KIT DE PUBLICAÇÃO (.MD)
 # =====================================================================
@@ -549,18 +598,26 @@ def main() -> None:
             print(f" ❌ Erro ao analisar '{srt_path.name}': {e}\n")
             continue
 
+        video_path = srt_path.with_suffix(".mp4").name
+
         if not cortes_gerados:
             print(f" 🚫 Vídeo vetado pela curadoria editorial (sem afinidade com o canal Política Direta).\n")
+            atualizar_veto_editorial_video(video_path, [], min_afinidade=args.min_afinidade)
             registrar_srt_analisado(srt_path.name)
             videos_vetados += 1
             continue
 
-        video_path = srt_path.with_suffix(".mp4").name
         tarefas, sobrescritas = manifesto.substituir_cortes_do_video(
             tarefas, video_path, cortes_gerados
         )
         # Salva a cada vídeo: se uma análise posterior falhar, nada se perde.
         manifesto.salvar(tarefas)
+        vetado_total = atualizar_veto_editorial_video(
+            video_path, cortes_gerados, min_afinidade=args.min_afinidade
+        )
+        if vetado_total:
+            videos_vetados += 1
+            print(" 🛡️  Todos os cortes ficaram abaixo da régua editorial; vídeo registrado em videos_vetados.json.")
 
         if sobrescritas:
             print(
