@@ -40,11 +40,11 @@
 - Produces em `manifesto.py`: `VIDEOS_VETADOS_FILE`, `carregar_videos_vetados`, `salvar_videos_vetados`, `registrar_video_vetado`, `remover_video_vetado`, `video_esta_vetado`.
 - Produces em `analisar_srt.py`: `atualizar_veto_editorial_video(video_path, cortes_gerados, min_afinidade)`.
 
-- [ ] **Step 1: Escrever os testes que falham em `tests/test_portao_editorial_vetos.py`**
-- [ ] **Step 2: Rodar `.\venv\Scripts\python.exe -m unittest tests.test_portao_editorial_vetos -v` e confirmar falha (RED)**
-- [ ] **Step 3: Implementar helpers em `manifesto.py` e integração em `analisar_srt.py`**
-- [ ] **Step 4: Rodar `.\venv\Scripts\python.exe -m unittest tests.test_portao_editorial_vetos tests.test_analisar_srt_seo tests.test_saneamento_manifesto tests.test_limpeza -v` e confirmar PASS (GREEN)**
-- [ ] **Step 5: Commit (`feat(editorial): persistir vetos da etapa 4 em videos_vetados.json`)**
+- [x] **Step 1: Escrever os testes que falham em `tests/test_portao_editorial_vetos.py`**
+- [x] **Step 2: Rodar `.\venv\Scripts\python.exe -m unittest tests.test_portao_editorial_vetos -v` e confirmar falha (RED)**
+- [x] **Step 3: Implementar helpers em `manifesto.py` e integração em `analisar_srt.py`**
+- [x] **Step 4: Rodar `.\venv\Scripts\python.exe -m unittest tests.test_portao_editorial_vetos tests.test_analisar_srt_seo tests.test_saneamento_manifesto tests.test_limpeza -v` e confirmar PASS (GREEN)**
+- [x] **Step 5: Commit (`feat(editorial): persistir vetos da etapa 4 em videos_vetados.json`)**
 
 ---
 
@@ -58,11 +58,11 @@
 - Consumes: `manifesto.carregar_videos_vetados`, `manifesto.registrar_video_vetado`, `manifesto.chave_video`, `manifesto.STATUS_DESCARTADO`.
 - Produces em `curadoria_longos.py`: `NOTA_AFINIDADE_MINIMA`, `CATEGORIAS_EDITORIAIS_VALIDAS`, `video_descartado_no_manifesto`, `avaliar_afinidade_longo`, `curar_e_renderizar_longo(..., min_afinidade=...)`.
 
-- [ ] **Step 1: Atualizar fixture e escrever novos testes de falha em `tests/test_curadoria_longos_otimizacao.py`**
-- [ ] **Step 2: Rodar `.\venv\Scripts\python.exe -m unittest tests.test_curadoria_longos_otimizacao -v` e confirmar falha (RED)**
-- [ ] **Step 3: Implementar filtragem de vetos e portão editorial *fail-closed* em `curadoria_longos.py`**
-- [ ] **Step 4: Rodar `.\venv\Scripts\python.exe -m unittest tests.test_curadoria_longos_otimizacao tests.test_portao_editorial_vetos -v` e confirmar PASS (GREEN)**
-- [ ] **Step 5: Commit (`feat(curadoria_longos): respeitar vetos da etapa 4 e impor portao editorial >= 85`)**
+- [x] **Step 1: Atualizar fixture e escrever novos testes de falha em `tests/test_curadoria_longos_otimizacao.py`**
+- [x] **Step 2: Rodar `.\venv\Scripts\python.exe -m unittest tests.test_curadoria_longos_otimizacao -v` e confirmar falha (RED)**
+- [x] **Step 3: Implementar filtragem de vetos e portão editorial *fail-closed* em `curadoria_longos.py`**
+- [x] **Step 4: Rodar `.\venv\Scripts\python.exe -m unittest tests.test_curadoria_longos_otimizacao tests.test_portao_editorial_vetos -v` e confirmar PASS (GREEN)**
+- [x] **Step 5: Commit (`feat(curadoria_longos): respeitar vetos da etapa 4 e impor portao editorial >= 85`)**
 
 ---
 
@@ -76,11 +76,11 @@
 **Interfaces:**
 - Produces em `download.py`: `PALAVRAS_BLOQUEADAS_PADRAO`, `_termo_casa_titulo`, `combinar_palavras_bloqueadas`.
 
-- [ ] **Step 1: Escrever os testes que falham em `tests/test_download_filtros.py`**
-- [ ] **Step 2: Rodar `.\venv\Scripts\python.exe -m unittest tests.test_download_filtros -v` e confirmar falha (RED)**
-- [ ] **Step 3: Implementar blacklist padrão com fronteira de início de palavra em `download.py` e atualizar `canais.json`**
-- [ ] **Step 4: Rodar `.\venv\Scripts\python.exe -m unittest tests.test_download_filtros tests.test_manutencao_tecnica -v` e confirmar PASS (GREEN)**
-- [ ] **Step 5: Commit (`feat(download): ampliar blacklist cultural e usar fronteira de palavra nos filtros`)**
+- [x] **Step 1: Escrever os testes que falham em `tests/test_download_filtros.py`**
+- [x] **Step 2: Rodar `.\venv\Scripts\python.exe -m unittest tests.test_download_filtros -v` e confirmar falha (RED)**
+- [x] **Step 3: Implementar blacklist padrão com fronteira de início de palavra em `download.py` e atualizar `canais.json`**
+- [x] **Step 4: Rodar `.\venv\Scripts\python.exe -m unittest tests.test_download_filtros tests.test_manutencao_tecnica -v` e confirmar PASS (GREEN)**
+- [x] **Step 5: Commit (`feat(download): ampliar blacklist cultural e usar fronteira de palavra nos filtros`)**
 
 ---
 
@@ -94,18 +94,18 @@
 - Consumes: `manifesto.carregar`, `manifesto.atualizar_campos`, `manifesto.registrar_video_vetado`, `manifesto.chave_video`, `manifesto.agora_iso`, `manifesto.STATUS_DESCARTADO`.
 - Produces em `publicar_youtube.py`: `remover_video_youtube(...)` e CLI `--remover-video` / `--motivo-remocao`.
 
-- [ ] **Step 1: Escrever os testes que falham em `tests/test_remover_video_youtube.py`**
-- [ ] **Step 2: Rodar `.\venv\Scripts\python.exe -m unittest tests.test_remover_video_youtube -v` e confirmar falha (RED)**
-- [ ] **Step 3: Implementar `remover_video_youtube` e CLI em `publicar_youtube.py`**
-- [ ] **Step 4: Rodar `.\venv\Scripts\python.exe -m unittest tests.test_remover_video_youtube tests.test_publicar_youtube_seo tests.test_alocador_slots_youtube -v` e confirmar PASS (GREEN)**
-- [ ] **Step 5: Commit (`feat(publicar_youtube): adicionar --remover-video com saneamento de manifesto e veto`)**
+- [x] **Step 1: Escrever os testes que falham em `tests/test_remover_video_youtube.py`**
+- [x] **Step 2: Rodar `.\venv\Scripts\python.exe -m unittest tests.test_remover_video_youtube -v` e confirmar falha (RED)**
+- [x] **Step 3: Implementar `remover_video_youtube` e CLI em `publicar_youtube.py`**
+- [x] **Step 4: Rodar `.\venv\Scripts\python.exe -m unittest tests.test_remover_video_youtube tests.test_publicar_youtube_seo tests.test_alocador_slots_youtube -v` e confirmar PASS (GREEN)**
+- [x] **Step 5: Commit (`feat(publicar_youtube): adicionar --remover-video com saneamento de manifesto e veto`)**
 
 ---
 
 ### Task 5: Execução Real da Remoção de `QMGpshTYIfI` e Verificação Completa
 
-- [ ] **Step 1: Rodar suíte completa `.\venv\Scripts\python.exe -m unittest discover -s tests -v`**
-- [ ] **Step 2: Rodar dry-run `.\venv\Scripts\python.exe publicar_youtube.py --remover-video QMGpshTYIfI --simular --motivo-remocao "fuga_editorial_literatura_tv_senado"`**
-- [ ] **Step 3: Executar remoção real `.\venv\Scripts\python.exe publicar_youtube.py --remover-video QMGpshTYIfI --motivo-remocao "fuga_editorial_literatura_tv_senado"`**
-- [ ] **Step 4: Verificar `temp/tarefas_corte.json`, `temp/videos_vetados.json`, `publicar_youtube.py --agenda`, `curadoria_longos.py --simular` e re-executar toda a suíte `unittest`**
-- [ ] **Step 5: Atualizar checklist do plano, commitar e informar `git push origin main` para o usuário**
+- [x] **Step 1: Rodar suíte completa `.\venv\Scripts\python.exe -m unittest discover -s tests -v`**
+- [x] **Step 2: Rodar dry-run `.\venv\Scripts\python.exe publicar_youtube.py --remover-video QMGpshTYIfI --simular --motivo-remocao "fuga_editorial_literatura_tv_senado"`**
+- [x] **Step 3: Executar remoção real `.\venv\Scripts\python.exe publicar_youtube.py --remover-video QMGpshTYIfI --motivo-remocao "fuga_editorial_literatura_tv_senado"`**
+- [x] **Step 4: Verificar `temp/tarefas_corte.json`, `temp/videos_vetados.json`, `publicar_youtube.py --agenda`, `curadoria_longos.py --simular` e re-executar toda a suíte `unittest`**
+- [x] **Step 5: Atualizar checklist do plano, commitar e informar `git push origin main` para o usuário**
