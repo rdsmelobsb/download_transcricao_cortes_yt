@@ -1,6 +1,8 @@
 import json
+import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import download
 
@@ -139,6 +141,138 @@ class TestDownloadFiltros(unittest.TestCase):
                     termos_esperados.issubset(bloqueadas_norm),
                     f"Faltando em {nome_canal}: {sorted(termos_esperados - bloqueadas_norm)}",
                 )
+
+    def test_bloqueia_esportes_na_tv_brasil_mesmo_com_patrocinio_petrobras(self):
+        canais = json.loads(CANAIS_PATH.read_text(encoding="utf-8"))
+        tv_brasil = next(c for c in canais if c.get("nome") == "TV BRASIL")
+        bloqueadas = download.combinar_palavras_bloqueadas(tv_brasil)
+        filtro = download.criar_filtro_video(
+            duracao_min=tv_brasil.get("duracao_min_segundos"),
+            duracao_max=tv_brasil.get("duracao_max_segundos"),
+            palavras_bloqueadas=bloqueadas,
+            palavras_obrigatorias=tv_brasil.get("palavras_obrigatorias"),
+        )
+
+        esportivos = [
+            "MELHORES MOMENTOS | INTERNACIONAL 3 X 0 VASCO | COPINHA F PETROBRAS",
+            "MELHORES MOMENTOS | FERROVIÁRIA 3 X 0 SÃO PAULO | COPINHA F PETROBRAS",
+            "MELHORES MOMENTOS | BOTAFOGO 0 X 2 INTERNACIONAL | COPINHA F PETROBRAS",
+            "Brasileirão Série A: rodada decisiva no futebol brasileiro",
+            "Torneio de futebol de areia | Petrobras",
+            "Campeonato Brasileiro: Petrobras amplia patrocínio",
+            "Flamengo 2 x 1 Palmeiras com apoio da Petrobras",
+            "Grêmio 1 x 3 Bahia | Petrobras",
+        ]
+        for titulo in esportivos:
+            with self.subTest(bloqueado=titulo):
+                self.assertIsNotNone(filtro({"title": titulo, "duration": 600}, incomplete=False))
+
+        politicos_validos = [
+            "Lula anuncia novo investimento da Petrobras e redução nos combustíveis",
+            "Projeto X 2026 da Petrobras no Congresso",
+            "Raio X 100% digital do SUS e governo",
+            "Raio X 1º lugar no governo federal",
+        ]
+        for titulo in politicos_validos:
+            with self.subTest(liberado=titulo):
+                self.assertIsNone(filtro({"title": titulo, "duration": 600}, incomplete=False))
+
+    def test_canais_json_tv_brasil_e_padrao_contem_termos_esportivos(self):
+        termos_universais = {
+            "melhores momentos",
+            "copinha",
+            "campeonato",
+            "futebol",
+            "brasileirao",
+        }
+        termos_placar_tv_brasil = {"x 0", "x 1", "x 2", "x 3"}
+        termos_tv_brasil = termos_universais | termos_placar_tv_brasil
+
+        padrao_norm = {download._normalizar_texto(t) for t in download.PALAVRAS_BLOQUEADAS_PADRAO}
+        self.assertTrue(
+            termos_universais.issubset(padrao_norm),
+            f"Faltando em PALAVRAS_BLOQUEADAS_PADRAO: {sorted(termos_universais - padrao_norm)}",
+        )
+
+        combinada_tv_brasil = {
+            download._normalizar_texto(t)
+            for t in download.combinar_palavras_bloqueadas(
+                {"nome": "TV BRASIL", "url": "https://www.youtube.com/@tvbrasil/videos"}
+            )
+        }
+        self.assertTrue(
+            termos_tv_brasil.issubset(combinada_tv_brasil),
+            f"Faltando em combinar_palavras_bloqueadas(TV BRASIL): {sorted(termos_tv_brasil - combinada_tv_brasil)}",
+        )
+
+        canais = json.loads(CANAIS_PATH.read_text(encoding="utf-8"))
+        tv_brasil = next(c for c in canais if c.get("nome") == "TV BRASIL")
+        tv_brasil_norm = {
+            download._normalizar_texto(t) for t in tv_brasil.get("palavras_bloqueadas", [])
+        }
+        self.assertTrue(
+            termos_tv_brasil.issubset(tv_brasil_norm),
+            f"Faltando em TV BRASIL (canais.json): {sorted(termos_tv_brasil - tv_brasil_norm)}",
+        )
+
+    def test_placares_stf_no_senado_nao_sao_bloqueados_por_x_0_a_3(self):
+        canais = json.loads(CANAIS_PATH.read_text(encoding="utf-8"))
+        senado = next(c for c in canais if c.get("nome") == "SENADO FEDERAL")
+        filtro_senado = download.criar_filtro_video(
+            duracao_min=senado.get("duracao_min_segundos"),
+            duracao_max=senado.get("duracao_max_segundos"),
+            palavras_bloqueadas=download.combinar_palavras_bloqueadas(senado),
+            palavras_obrigatorias=senado.get("palavras_obrigatorias"),
+        )
+        for titulo in (
+            "STF decide por 11 x 0 revisão de aposentadoria",
+            "Placar de 6 x 2 no STF sobre piso salarial",
+        ):
+            with self.subTest(titulo=titulo):
+                self.assertIsNone(filtro_senado({"title": titulo, "duration": 600}, incomplete=False))
+
+    def test_opcoes_base_ydl_limita_resolucao_a_1080p(self):
+        opts = download._opcoes_base_ydl("temp/%(id)s.%(ext)s")
+        self.assertEqual(
+            opts["format"],
+            "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best",
+        )
+
+    def test_monitorar_canais_propaga_formato_1080p_ao_yt_dlp(self):
+        opts_recebidas = []
+
+        class _FakeYDL:
+            def __init__(self, opts):
+                opts_recebidas.append(opts)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def download(self, urls):
+                return 0
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            cfg = tmp / "canais.json"
+            cfg.write_text(
+                json.dumps([{"nome": "TV BRASIL", "url": "https://www.youtube.com/@tvbrasil/videos", "ativo": True}]),
+                encoding="utf-8",
+            )
+            with (
+                patch.object(download, "TEMP_DIR", tmp),
+                patch.object(download, "ARCHIVE_FILE", tmp / "archive.txt"),
+                patch.object(download.yt_dlp, "YoutubeDL", side_effect=_FakeYDL),
+            ):
+                download.monitorar_canais(config_path=cfg, dry_run=True)
+
+        self.assertEqual(len(opts_recebidas), 1)
+        self.assertEqual(
+            opts_recebidas[0]["format"],
+            "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best",
+        )
 
 
 if __name__ == "__main__":

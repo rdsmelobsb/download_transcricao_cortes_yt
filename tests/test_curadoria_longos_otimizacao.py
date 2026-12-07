@@ -136,6 +136,7 @@ class TestCuradoriaLongosOtimizacao(unittest.TestCase):
                 redirect_stdout(buf),
                 patch.object(curadoria_longos, "TEMP_DIR", tmp),
                 patch.object(curadoria_longos, "OUTPUT_DIR", tmp / "out"),
+                patch.object(curadoria_longos, "HISTORICO_SRT_FILE", tmp / "historico_srt_analisados.txt"),
                 patch.object(curadoria_longos, "_duracao_video_segundos", return_value=1500.0),
                 patch.object(curadoria_longos.manifesto, "carregar", return_value=[]),
                 patch.object(curadoria_longos.manifesto, "salvar", side_effect=lambda x: salvos.append(list(x))),
@@ -190,6 +191,7 @@ class TestCuradoriaLongosOtimizacao(unittest.TestCase):
             with (
                 redirect_stdout(buf),
                 patch.object(curadoria_longos, "TEMP_DIR", tmp),
+                patch.object(curadoria_longos, "HISTORICO_SRT_FILE", tmp / "historico_srt_analisados.txt"),
                 patch.object(curadoria_longos.manifesto, "carregar", return_value=[]),
                 patch.object(curadoria_longos.manifesto, "VIDEOS_VETADOS_FILE", tmp / "videos_vetados.json"),
                 patch.dict(os.environ, {"GEMINI_API_KEY": "fake-key"}),
@@ -207,6 +209,7 @@ class TestCuradoriaLongosOtimizacao(unittest.TestCase):
             with (
                 redirect_stdout(buf),
                 patch.object(curadoria_longos, "TEMP_DIR", tmp),
+                patch.object(curadoria_longos, "HISTORICO_SRT_FILE", tmp / "historico_srt_analisados.txt"),
                 patch.object(curadoria_longos, "_duracao_video_segundos", return_value=240.0),
                 patch.object(curadoria_longos.manifesto, "carregar", return_value=[]),
                 patch.object(curadoria_longos.manifesto, "VIDEOS_VETADOS_FILE", tmp / "videos_vetados.json"),
@@ -243,6 +246,7 @@ class TestCuradoriaLongosOtimizacao(unittest.TestCase):
             with (
                 redirect_stdout(buf),
                 patch.object(curadoria_longos, "TEMP_DIR", tmp),
+                patch.object(curadoria_longos, "HISTORICO_SRT_FILE", tmp / "historico_srt_analisados.txt"),
                 patch.object(curadoria_longos.manifesto, "carregar", return_value=[]),
                 patch.object(curadoria_longos.manifesto, "VIDEOS_VETADOS_FILE", vetados_file),
                 patch.object(curadoria_longos, "_duracao_video_segundos", side_effect=AssertionError("Não deveria medir duração")),
@@ -274,6 +278,7 @@ class TestCuradoriaLongosOtimizacao(unittest.TestCase):
             with (
                 redirect_stdout(buf),
                 patch.object(curadoria_longos, "TEMP_DIR", tmp),
+                patch.object(curadoria_longos, "HISTORICO_SRT_FILE", tmp / "historico_srt_analisados.txt"),
                 patch.object(curadoria_longos.manifesto, "carregar", return_value=tarefas_manifesto),
                 patch.object(curadoria_longos.manifesto, "VIDEOS_VETADOS_FILE", tmp / "videos_vetados.json"),
                 patch.object(curadoria_longos, "_duracao_video_segundos", side_effect=AssertionError("Não deveria medir duração")),
@@ -396,6 +401,7 @@ class TestCuradoriaLongosOtimizacao(unittest.TestCase):
             with (
                 redirect_stdout(buf),
                 patch.object(curadoria_longos, "TEMP_DIR", tmp),
+                patch.object(curadoria_longos, "HISTORICO_SRT_FILE", tmp / "historico_srt_analisados.txt"),
                 patch.object(curadoria_longos, "_duracao_video_segundos", return_value=1500.0),
                 patch.object(curadoria_longos.manifesto, "carregar", return_value=[]),
                 patch.object(curadoria_longos.manifesto, "VIDEOS_VETADOS_FILE", vetados_file),
@@ -408,6 +414,122 @@ class TestCuradoriaLongosOtimizacao(unittest.TestCase):
             self.assertNotIn("Erro ao processar longo", buf.getvalue())
             self.assertIn("vetado", buf.getvalue().lower())
             self.assertFalse(vetados_file.exists())
+
+    def test_curar_longo_pula_video_vetado_implicitamente_no_historico_srt_sem_tarefas_no_manifesto(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            vid = tmp / "20261205_VETo1234567_Video_reprovado.mp4"
+            srt = tmp / "20261205_VETo1234567_Video_reprovado.srt"
+            vid.write_bytes(b"0")
+            srt.write_text("1\n00:00:00,000 --> 00:00:05,000\nSem afinidade.\n", encoding="utf-8")
+
+            hist_file = tmp / "historico_srt_analisados.txt"
+            hist_file.write_text(f"{srt.name}\n", encoding="utf-8")
+            vetados_file = tmp / "videos_vetados.json"
+
+            buf = io.StringIO()
+            with (
+                redirect_stdout(buf),
+                patch.object(curadoria_longos, "TEMP_DIR", tmp),
+                patch.object(curadoria_longos, "HISTORICO_SRT_FILE", hist_file),
+                patch.object(curadoria_longos.manifesto, "carregar", return_value=[]),
+                patch.object(curadoria_longos.manifesto, "VIDEOS_VETADOS_FILE", vetados_file),
+                patch.object(curadoria_longos, "_duracao_video_segundos", side_effect=AssertionError("Não deveria medir duração")),
+                patch.object(curadoria_longos.genai, "Client", side_effect=AssertionError("Não deveria chamar Gemini")),
+                patch.dict(os.environ, {"GEMINI_API_KEY": "fake-key"}),
+            ):
+                gerados = curadoria_longos.curar_e_renderizar_longo(limite=1, simular=False)
+
+            out_lower = buf.getvalue().lower()
+            self.assertEqual(gerados, 0)
+            self.assertIn("pulando", out_lower)
+            self.assertIn("veto", out_lower)
+            self.assertTrue(vetados_file.exists())
+            vetados_data = json.loads(vetados_file.read_text(encoding="utf-8"))
+            self.assertIn("VETo1234567", vetados_data)
+            self.assertEqual(vetados_data["VETo1234567"]["origem"], "analisar_srt_historico")
+
+    def test_curar_longo_nao_bloqueia_video_no_historico_srt_quando_ha_corte_aprovado_no_manifesto(self):
+        video_name = "20261205_APRo1234567_Salario_minimo.mp4"
+        srt_name = "20261205_APRo1234567_Salario_minimo.srt"
+        analisados_srt = {srt_name}
+
+        tarefas_publicado = [
+            {
+                "id": "APRo1234567_1",
+                "video_path": video_name,
+                "status": curadoria_longos.manifesto.STATUS_PUBLICADO,
+            }
+        ]
+        tarefas_pendente = [
+            {
+                "id": "APRo1234567_1",
+                "video_path": video_name,
+                "status": curadoria_longos.manifesto.STATUS_PENDENTE,
+            }
+        ]
+
+        self.assertFalse(
+            curadoria_longos.video_vetado_sem_cortes_no_historico(
+                video_name, tarefas_publicado, analisados_srt
+            )
+        )
+        self.assertFalse(
+            curadoria_longos.video_vetado_sem_cortes_no_historico(
+                video_name, tarefas_pendente, analisados_srt
+            )
+        )
+        self.assertTrue(
+            curadoria_longos.video_vetado_sem_cortes_no_historico(
+                video_name, [], analisados_srt
+            )
+        )
+        tarefas_misto = [
+            {
+                "id": "APRo1234567_1",
+                "video_path": video_name,
+                "status": curadoria_longos.manifesto.STATUS_DESCARTADO,
+            },
+            {
+                "id": "APRo1234567_2",
+                "video_path": video_name,
+                "status": curadoria_longos.manifesto.STATUS_PENDENTE,
+            },
+        ]
+        self.assertFalse(curadoria_longos.video_descartado_no_manifesto(video_name, tarefas_misto))
+
+    def test_curar_longo_identifica_video_com_longo_por_chave_video(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            vid = tmp / "20261205_LONg1234567_Outro_nome.mp4"
+            srt = tmp / "20261205_LONg1234567_Outro_nome.srt"
+            vid.write_bytes(b"0")
+            srt.write_text("1\n00:00:00,000 --> 00:00:05,000\nDebate.\n", encoding="utf-8")
+
+            tarefas = [
+                {
+                    "id": "longo_LONg1234567_1",
+                    "tipo": "longo",
+                    "video_path": "temp/20261205_LONg1234567_Outro_nome.mp4",
+                    "status": curadoria_longos.manifesto.STATUS_PUBLICADO,
+                }
+            ]
+
+            buf = io.StringIO()
+            with (
+                redirect_stdout(buf),
+                patch.object(curadoria_longos, "TEMP_DIR", tmp),
+                patch.object(curadoria_longos, "HISTORICO_SRT_FILE", tmp / "historico_srt_analisados.txt"),
+                patch.object(curadoria_longos.manifesto, "carregar", return_value=tarefas),
+                patch.object(curadoria_longos.manifesto, "VIDEOS_VETADOS_FILE", tmp / "videos_vetados.json"),
+                patch.object(curadoria_longos, "_duracao_video_segundos", side_effect=AssertionError("Não deveria medir duração")),
+                patch.object(curadoria_longos.genai, "Client", side_effect=AssertionError("Não deveria chamar Gemini")),
+                patch.dict(os.environ, {"GEMINI_API_KEY": "fake-key"}),
+            ):
+                gerados = curadoria_longos.curar_e_renderizar_longo(limite=1, simular=False)
+
+            self.assertEqual(gerados, 0)
+            self.assertIn("já possuem longo: 1", buf.getvalue().lower())
 
 
 if __name__ == "__main__":

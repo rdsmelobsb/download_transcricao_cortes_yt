@@ -11,6 +11,7 @@ salva os dados no manifesto (temp/tarefas_corte.json), gera o relatório executi
 
 import argparse
 import json
+import os
 import re
 import sys
 import time
@@ -34,6 +35,16 @@ RELATORIO_KWAI_MD = CORTES_PRONTOS_DIR / "relatorio_desempenho_kwai.md"
 PADROES_KWAI_JSON = PROMPTS_DIR / "padroes_vencedores_kwai.json"
 
 KWAI_PACKAGE = "com.kwai.video"
+KWAI_PERFIL_IDENTIFICADORES_PADRAO: tuple[str, ...] = ("rdsdogsLover", "Mathilda News")
+_PLAYER_METRIC_RESOURCE_IDS: set[str] = {
+    "com.kwai.video.basis:id/bottom_browse_record_text",
+    "com.kwai.video.basis:id/like_count_view",
+    "com.kwai.video.basis:id/comment_count_view",
+    "com.kwai.video.basis:id/slide_play_tv_user_info_desc",
+}
+MAX_REPETICOES_CONSECUTIVAS_METRICAS: int = 3
+JANELA_VIDEO_RECEM_PUBLICADO_MINUTOS: float = 5.0
+LIMITE_VIEWS_RECEM_PUBLICADO: int = 10_000
 
 
 # =====================================================================
@@ -96,7 +107,13 @@ def parsear_bounds(bounds_str: str) -> tuple[int, int, int, int]:
 
 def extrair_metricas_tela_player(xml: str) -> dict[str, Any]:
     """Extrai views, likes, comments, shares e legenda da hierarquia XML do player Kwai."""
-    root = ET.fromstring(xml)
+    vazias = {"views": 0, "likes": 0, "comments": 0, "shares": 0, "legenda": ""}
+    if not xml or not xml.strip():
+        return vazias
+    try:
+        root = ET.fromstring(xml)
+    except ET.ParseError:
+        return vazias
     views = 0
     likes = 0
     comments = 0
@@ -104,6 +121,8 @@ def extrair_metricas_tela_player(xml: str) -> dict[str, Any]:
     legenda = ""
 
     for node in root.iter("node"):
+        if not _node_visivel_na_tela(node):
+            continue
         rid = (node.attrib.get("resource-id") or "").strip()
         txt = (node.attrib.get("text") or "").strip()
 
@@ -227,17 +246,172 @@ def _clicar_aba_perfil(device, timeout: float = 10.0) -> bool:
     return False
 
 
-def _aguardar_grade_perfil(device, timeout: float = 8.0) -> bool:
-    """Aguarda a grade de vídeos ou cabeçalho do perfil carregar via polling."""
+def obter_identificadores_perfil(perfil_override: Optional[str] = None) -> tuple[str, ...]:
+    """Retorna os identificadores esperados (@ / nome) do perfil alvo no Kwai."""
+    bruto = perfil_override if perfil_override is not None else os.getenv("KWAI_PERFIL_IDENTIFICADORES", "")
+    if bruto and bruto.strip():
+        itens: list[str] = []
+        vistos: set[str] = set()
+        for parte in bruto.split(","):
+            limpo = parte.strip().lstrip("@")
+            if limpo and limpo.lower() not in vistos:
+                vistos.add(limpo.lower())
+                itens.append(limpo)
+        if itens:
+            return tuple(itens)
+    return KWAI_PERFIL_IDENTIFICADORES_PADRAO
+
+
+def _node_visivel_na_tela(node: ET.Element) -> bool:
+    """Retorna False se o nó estiver marcado como invisível ou com bounds nulos/inválidos."""
+    if (node.attrib.get("visible-to-user") or "").strip().lower() == "false":
+        return False
+    bounds = (node.attrib.get("bounds") or "").strip()
+    if bounds:
+        x1, y1, x2, y2 = parsear_bounds(bounds)
+        if x2 <= x1 or y2 <= y1 or x2 <= 0 or y2 <= 0:
+            return False
+    return True
+
+
+def _xml_esta_no_player(xml: str) -> bool:
+    """Retorna True se a hierarquia XML exibir controles/métricas visíveis do player ou feed."""
+    if not xml or not xml.strip():
+        return False
+    try:
+        root = ET.fromstring(xml)
+    except ET.ParseError:
+        return False
+    for node in root.iter("node"):
+        rid = (node.attrib.get("resource-id") or "").strip()
+        if rid in _PLAYER_METRIC_RESOURCE_IDS and _node_visivel_na_tela(node):
+            return True
+    return False
+
+
+def xml_confirma_perfil_alvo(
+    xml: str,
+    identificadores: Optional[tuple[str, ...] | list[str]] = None,
+) -> bool:
+    """
+    Confirma pela hierarquia XML que estamos na aba Perfil da conta configurada
+    (ex.: @rdsdogsLover / Mathilda News) e não no feed Home ou player de terceiros.
+    """
+    if not xml or not xml.strip():
+        return False
+    try:
+        root = ET.fromstring(xml)
+    except ET.ParseError:
+        return False
+
+    ids_brutos = obter_identificadores_perfil() if identificadores is None else identificadores
+    alvos = [
+        re.sub(r"\s+", " ", str(i).strip()).lstrip("@").lower()
+        for i in ids_brutos
+        if str(i).strip().lstrip("@")
+    ]
+    if not alvos:
+        return False
+
+    encontrou_identificador = False
+    for node in root.iter("node"):
+        if not _node_visivel_na_tela(node):
+            continue
+        rid = (node.attrib.get("resource-id") or "").strip()
+        if rid in _PLAYER_METRIC_RESOURCE_IDS:
+            return False
+        if encontrou_identificador:
+            continue
+        for bruto in (node.attrib.get("text") or "", node.attrib.get("content-desc") or ""):
+            texto_norm = re.sub(r"\s+", " ", bruto.strip()).lower().replace("@", "")
+            if not texto_norm:
+                continue
+            if any(re.search(rf"(?<!\w){re.escape(alvo)}(?!\w)", texto_norm) for alvo in alvos):
+                encontrou_identificador = True
+                break
+
+    return encontrou_identificador
+
+
+def _parse_iso_dt(valor: Any) -> Optional[datetime]:
+    if not valor:
+        return None
+    try:
+        return datetime.fromisoformat(str(valor).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def validar_sanidade_metricas_kwai(
+    coletados: list[dict[str, Any]],
+    agora: Optional[datetime] = None,
+    max_repeticoes_consecutivas: int = MAX_REPETICOES_CONSECUTIVAS_METRICAS,
+    janela_recem_publicado_min: float = JANELA_VIDEO_RECEM_PUBLICADO_MINUTOS,
+    max_views_recem_publicado: int = LIMITE_VIEWS_RECEM_PUBLICADO,
+) -> tuple[bool, Optional[str]]:
+    """
+    Valida sanidade dos dados coletados no Kwai antes de atualizar manifesto e JSON:
+    1) Bloqueia se >= 3 vídeos consecutivos retornarem exatamente (views, likes, comments).
+    2) Bloqueia se um vídeo publicado há < 5 minutos aparecer com >= 10.000 views.
+    """
+    if not coletados:
+        return False, "Nenhum registro coletado para validar."
+
+    tupla_anterior: Optional[tuple[int, int, int]] = None
+    consecutivos = 0
+    for r in coletados:
+        views = int(r.get("views", 0) or 0)
+        likes = int(r.get("likes", 0) or 0)
+        comments = int(r.get("comments", 0) or 0)
+        tupla = (views, likes, comments)
+
+        if tupla == tupla_anterior:
+            consecutivos += 1
+        else:
+            tupla_anterior = tupla
+            consecutivos = 1
+
+        if consecutivos >= max_repeticoes_consecutivas:
+            return (
+                False,
+                f"{consecutivos} vídeos consecutivos retornaram exatamente a mesma tupla "
+                f"(views={views}, likes={likes}, comments={comments}).",
+            )
+
+        pub_dt = _parse_iso_dt(r.get("kwai_publicado_em"))
+        if pub_dt is not None:
+            ref_dt = agora or _parse_iso_dt(r.get("atualizado_em")) or datetime.now()
+            if pub_dt.tzinfo is not None and ref_dt.tzinfo is None:
+                pub_cmp = pub_dt.astimezone().replace(tzinfo=None)
+                ref_cmp = ref_dt
+            elif pub_dt.tzinfo is None and ref_dt.tzinfo is not None:
+                pub_cmp = pub_dt
+                ref_cmp = ref_dt.astimezone().replace(tzinfo=None)
+            else:
+                pub_cmp = pub_dt
+                ref_cmp = ref_dt
+            idade_seg = (ref_cmp - pub_cmp).total_seconds()
+            if -60.0 <= idade_seg < janela_recem_publicado_min * 60.0 and views >= max_views_recem_publicado:
+                return (
+                    False,
+                    f"Vídeo [{r.get('id', '?')}] publicado há {max(0, int(round(idade_seg)))}s "
+                    f"(< {janela_recem_publicado_min:g} min) apareceu com {views} views.",
+                )
+
+    return True, None
+
+
+def _aguardar_grade_perfil(
+    device,
+    timeout: float = 8.0,
+    identificadores: Optional[tuple[str, ...] | list[str]] = None,
+) -> bool:
+    """Aguarda a UI confirmar explicitamente o @/nome do perfil alvo (fora do player/feed)."""
     fim = time.time() + timeout
     while time.time() < fim:
         try:
-            if (
-                device(resourceId="com.kwai.video.basis_extension:id/thumb").exists
-                or device(resourceId="com.kwai.video.basis:id/user_name").exists
-                or device(textContains="Publicações").exists
-                or device(textContains="Curtidas").exists
-            ):
+            xml = device.dump_hierarchy()
+            if xml_confirma_perfil_alvo(xml, identificadores=identificadores):
                 return True
         except Exception:
             pass
@@ -259,12 +433,17 @@ def _aguardar_app_primeiro_plano(device, timeout: float = 12.0) -> bool:
     return False
 
 
-def abrir_perfil_kwai(device, max_tentativas: int = 2) -> bool:
+def abrir_perfil_kwai(
+    device,
+    max_tentativas: int = 3,
+    identificadores: Optional[tuple[str, ...] | list[str]] = None,
+) -> bool:
     """
     Acorda a tela via ADB, força o retorno limpo ao ecrã inicial do Kwai e
-    navega deterministicamente para a aba 'Perfil' via seletores de UI.
+    navega deterministicamente para a aba 'Perfil' confirmando o @/nome alvo.
     """
     acordar_tela_adb(device)
+    alvos = tuple(identificadores) if identificadores is not None else obter_identificadores_perfil()
 
     for tentativa in range(1, max_tentativas + 1):
         print(f"🚀 Reiniciando Kwai para estado inicial determinístico (tentativa {tentativa}/{max_tentativas})...")
@@ -286,26 +465,42 @@ def abrir_perfil_kwai(device, max_tentativas: int = 2) -> bool:
 
         if _clicar_aba_perfil(device, timeout=10.0):
             _dispensar_overlays_kwai(device)
-            if _aguardar_grade_perfil(device, timeout=8.0):
+            if _aguardar_grade_perfil(device, timeout=5.0, identificadores=alvos):
                 return True
+            # Retry rápido sem reiniciar caso splash/banner tenha engolido o 1º clique
+            _dispensar_overlays_kwai(device)
+            if _clicar_aba_perfil(device, timeout=4.0):
+                _dispensar_overlays_kwai(device)
+                if _aguardar_grade_perfil(device, timeout=5.0, identificadores=alvos):
+                    return True
 
         try:
             atual = device.app_current()
-            print(f"⚠️ Navegação para 'Perfil' não confirmada na tentativa {tentativa} (tela atual: {atual}).")
+            print(
+                f"⚠️ Navegação para 'Perfil' ({', '.join(alvos)}) não confirmada na tentativa "
+                f"{tentativa} (tela atual: {atual})."
+            )
         except Exception:
-            print(f"⚠️ Navegação para 'Perfil' não confirmada na tentativa {tentativa}.")
+            print(f"⚠️ Navegação para 'Perfil' ({', '.join(alvos)}) não confirmada na tentativa {tentativa}.")
 
     return False
 
 
 def _buscar_coord_primeiro_video_no_xml(xml: str, altura_tela: int) -> Optional[tuple[int, int]]:
     """Extrai o centro (x, y) do primeiro thumb não-fixado dentro da faixa segura da tela."""
-    root = ET.fromstring(xml)
+    if not xml or not xml.strip():
+        return None
+    try:
+        root = ET.fromstring(xml)
+    except ET.ParseError:
+        return None
     fixados_bounds: list[tuple[int, int, int, int]] = []
     thumbs_bounds: list[tuple[int, int, int, int]] = []
     limite_inferior_y = int(altura_tela * 0.80)
 
     for node in root.iter("node"):
+        if not _node_visivel_na_tela(node):
+            continue
         rid = (node.attrib.get("resource-id") or "").strip()
         txt = (node.attrib.get("text") or "").strip()
         bounds = parsear_bounds(node.attrib.get("bounds", ""))
@@ -340,19 +535,33 @@ def _buscar_coord_primeiro_video_no_xml(xml: str, altura_tela: int) -> Optional[
     return None
 
 
-def localizar_primeiro_video_nao_fixado(device) -> Optional[tuple[int, int]]:
+def localizar_primeiro_video_nao_fixado(
+    device,
+    identificadores: Optional[tuple[str, ...] | list[str]] = None,
+) -> Optional[tuple[int, int]]:
     """
     Analisa a grade do perfil do Kwai e encontra o centro (x, y) do primeiro
     vídeo NÃO fixado no topo (ou seja, o corte mais recente postado).
     """
-    if not abrir_perfil_kwai(device):
+    alvos = tuple(identificadores) if identificadores is not None else obter_identificadores_perfil()
+    if not abrir_perfil_kwai(device, identificadores=alvos):
         return None
 
     w, h = device.window_size()
 
-    # Inspeciona o XML atual ANTES de rolar; só rola se nenhum thumb válido estiver visível
+    # Inspeciona o XML atual ANTES de rolar; na primeira leitura exige confirmação explícita do @/nome alvo
     for tentativa in range(5):
         xml = device.dump_hierarchy()
+        if tentativa == 0:
+            if not xml_confirma_perfil_alvo(xml, identificadores=alvos):
+                print(
+                    f"❌ Hierarquia de UI não confirmou o perfil alvo ({', '.join(alvos)}) antes do clique na grade."
+                )
+                return None
+        elif _xml_esta_no_player(xml):
+            print("❌ UI inesperadamente no player/feed durante rolagem da grade; abortando seleção.")
+            return None
+
         coord = _buscar_coord_primeiro_video_no_xml(xml, h)
         if coord:
             return coord
@@ -388,6 +597,7 @@ def coletar_metricas_kwai(
     device,
     tarefas_kwai: list[dict[str, Any]],
     limite: Optional[int] = None,
+    identificadores: Optional[tuple[str, ...] | list[str]] = None,
 ) -> list[dict[str, Any]]:
     """
     Abre o corte mais recente não-fixado no perfil do Kwai e desliza para cima
@@ -401,7 +611,7 @@ def coletar_metricas_kwai(
         return []
 
     print(f"🔎 Localizando o corte mais recente no perfil do Kwai ({total} vídeos para auditar)...")
-    coord = localizar_primeiro_video_nao_fixado(device)
+    coord = localizar_primeiro_video_nao_fixado(device, identificadores=identificadores)
     if not coord:
         print("❌ Não foi possível localizar a grade de vídeos no perfil do Kwai.")
         print("-> Abra o app Kwai na aba 'Perfil' e tente novamente.")
@@ -419,11 +629,16 @@ def coletar_metricas_kwai(
         w_tmp, h_tmp = device.window_size()
         _swipe_adb(device, int(w_tmp * 0.5), int(h_tmp * 0.62), int(w_tmp * 0.5), int(h_tmp * 0.35), duration_ms=300)
         time.sleep(1.2)
-        coord_retry = _buscar_coord_primeiro_video_no_xml(device.dump_hierarchy(), h_tmp)
+        xml_retry = device.dump_hierarchy()
+        coord_retry = (
+            None
+            if _xml_esta_no_player(xml_retry)
+            else _buscar_coord_primeiro_video_no_xml(xml_retry, h_tmp)
+        )
         if coord_retry:
             cx, cy = coord_retry
-        device.click(cx, cy)
-        time.sleep(2.5)
+            device.click(cx, cy)
+            time.sleep(2.5)
         if not _player_aberto(device):
             print("❌ Não foi possível abrir o player do vídeo no Kwai (verifique se a tela está desbloqueada).")
             return []
@@ -468,6 +683,13 @@ def coletar_metricas_kwai(
             f"💬 {m['comments']:>2} | ↗️ {m['shares']:>2} | {engajamento:>5.2f}% | "
             f"[{tarefa['id']}] {tarefa.get('title', '')[:42]}"
         )
+
+        valido, motivo_sanidade = validar_sanidade_metricas_kwai(coletados)
+        if not valido:
+            print(f"❌ Coleta abortada por validação de sanidade: {motivo_sanidade}")
+            device.press("back")
+            time.sleep(1.0)
+            return []
 
         if idx < total:
             _swipe_adb(device, int(w * 0.5), int(h * 0.65), int(w * 0.5), int(h * 0.18), duration_ms=220)
@@ -679,6 +901,10 @@ def main() -> None:
         default=20,
         help="Intervalo em segundos antes de auditar para estabilização pós-publicação (padrão: 20).",
     )
+    parser.add_argument(
+        "--perfil",
+        help="Identificador(es) esperados do perfil Kwai separados por vírgula (padrão: rdsdogsLover,Mathilda News).",
+    )
     args = parser.parse_args()
 
     try:
@@ -698,10 +924,24 @@ def main() -> None:
         print(f"⏳ Aguardando {args.espera_inicial}s para estabilização pós-publicação no Kwai...")
         time.sleep(args.espera_inicial)
 
+    identificadores = obter_identificadores_perfil(args.perfil)
     device, _serial = publicar_kwai.conectar_dispositivo(args.serial)
-    coletados = coletar_metricas_kwai(device, tarefas_kwai, limite=args.limite)
+    coletados = coletar_metricas_kwai(
+        device,
+        tarefas_kwai,
+        limite=args.limite,
+        identificadores=identificadores,
+    )
 
     if not coletados:
+        sys.exit(1)
+
+    valido, motivo_anomalia = validar_sanidade_metricas_kwai(coletados)
+    if not valido:
+        print(
+            f"❌ Gravação abortada para proteger manifesto e padroes_vencedores_kwai.json: "
+            f"{motivo_anomalia}"
+        )
         sys.exit(1)
 
     # Grava no manifesto

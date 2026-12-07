@@ -31,6 +31,7 @@ BASE_DIR = Path(__file__).resolve().parent
 TEMP_DIR = BASE_DIR / "temp"
 OUTPUT_DIR = BASE_DIR / "cortes_prontos"
 ENV_FILE = BASE_DIR / ".env"
+HISTORICO_SRT_FILE = BASE_DIR / "historico_srt_analisados.txt"
 MODELO_GEMINI_PADRAO = "gemini-2.5-flash"
 NOTA_AFINIDADE_MINIMA = 85
 CATEGORIAS_EDITORIAIS_VALIDAS = {
@@ -169,11 +170,44 @@ def video_descartado_no_manifesto(
     cortes_video = [
         t for t in tarefas
         if t.get("tipo") != "longo"
+        and t.get("video_path")
         and manifesto.chave_video(str(t.get("video_path") or "")) == chave
     ]
     return bool(cortes_video) and all(
         t.get("status") == manifesto.STATUS_DESCARTADO for t in cortes_video
     )
+
+
+def _carregar_historico_srt(historico_file: Optional[Path] = None) -> set[str]:
+    """Carrega o conjunto de arquivos .srt já analisados na Etapa 4."""
+    alvo = historico_file if historico_file is not None else HISTORICO_SRT_FILE
+    if not alvo.exists():
+        return set()
+    return {
+        linha.strip()
+        for linha in alvo.read_text(encoding="utf-8", errors="ignore").splitlines()
+        if linha.strip()
+    }
+
+
+def video_vetado_sem_cortes_no_historico(
+    video_name: str,
+    tarefas: list[dict[str, Any]],
+    analisados_srt: set[str],
+) -> bool:
+    """
+    Retorna True se o .srt já passou pela Etapa 4 (historico_srt_analisados.txt)
+    sem gerar nenhuma tarefa no manifesto (veto implícito da Etapa 4).
+    """
+    srt_name = Path(video_name).with_suffix(".srt").name
+    if srt_name not in analisados_srt:
+        return False
+    chave = manifesto.chave_video(video_name)
+    for t in tarefas:
+        vp = str(t.get("video_path") or "")
+        if vp and manifesto.chave_video(vp) == chave:
+            return False
+    return True
 
 
 def avaliar_afinidade_longo(
@@ -228,8 +262,11 @@ def curar_e_renderizar_longo(
 
     tarefas = manifesto.carregar()
     vetados = manifesto.carregar_videos_vetados()
+    analisados_srt = _carregar_historico_srt()
     videos_com_longo = {
-        t.get("video_path") for t in tarefas if t.get("tipo") == "longo"
+        manifesto.chave_video(str(t.get("video_path") or ""))
+        for t in tarefas
+        if t.get("tipo") == "longo" and t.get("video_path")
     }
 
     originais_com_srt = sorted(
@@ -241,7 +278,10 @@ def curar_e_renderizar_longo(
         key=lambda p: p.stat().st_mtime,
         reverse=True,
     )
-    candidatos_sem_longo = [p for p in originais_com_srt if p.name not in videos_com_longo]
+    candidatos_sem_longo = [
+        p for p in originais_com_srt
+        if manifesto.chave_video(p.name) not in videos_com_longo
+    ]
     ja_com_longo = len(originais_com_srt) - len(candidatos_sem_longo)
 
     candidatos: list[Path] = []
@@ -258,6 +298,21 @@ def curar_e_renderizar_longo(
             print(
                 f"🚫 Pulando '{p.name}': todos os cortes da Etapa 4 foram descartados por baixa afinidade."
             )
+            continue
+        if video_vetado_sem_cortes_no_historico(p.name, tarefas, analisados_srt):
+            pulados_vetados += 1
+            motivo_veto = "Analisado na Etapa 4 sem cortes aprovados no manifesto (veto implícito)."
+            print(
+                f"🚫 Pulando '{p.name}': já analisado na Etapa 4 sem cortes aprovados no manifesto (veto implícito)."
+            )
+            if not simular:
+                manifesto.registrar_video_vetado(
+                    p.name,
+                    motivo=motivo_veto,
+                    origem="analisar_srt_historico",
+                    nota_afinidade=0,
+                    categoria_editorial="FORA_DO_NICHO",
+                )
             continue
         candidatos.append(p)
 

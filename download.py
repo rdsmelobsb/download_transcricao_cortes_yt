@@ -44,12 +44,26 @@ PALAVRAS_BLOQUEADAS_PADRAO: tuple[str, ...] = (
     "musica",
     "orquestra",
     "coral",
+    "melhores momentos",
+    "copinha",
+    "campeonato",
+    "futebol",
+    "brasileirao",
 )
+
+PALAVRAS_BLOQUEADAS_PLACAR_TV_BRASIL: tuple[str, ...] = (
+    "x 0",
+    "x 1",
+    "x 2",
+    "x 3",
+)
+
+FORMATO_VIDEO_PADRAO: str = "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best"
 
 def _opcoes_base_ydl(output_template: str) -> dict:
     """Retorna as opções comuns do yt-dlp, incluindo autenticação via cookies."""
     ydl_opts = {
-        "format": "bestvideo+bestaudio/best",
+        "format": FORMATO_VIDEO_PADRAO,
         "merge_output_format": "mp4",
         "outtmpl": output_template,
         "quiet": False,
@@ -83,12 +97,20 @@ def _termo_casa_titulo(termo_norm: str, titulo_norm: str) -> bool:
     """Verifica se termo aparece no título iniciando uma palavra (evita falso positivo de substring)."""
     if not termo_norm or not titulo_norm:
         return False
-    return bool(re.search(rf"(?<!\w){re.escape(termo_norm)}", titulo_norm))
+    sufixo = r"(?!\w)" if termo_norm[-1].isdigit() else ""
+    return bool(re.search(rf"(?<!\w){re.escape(termo_norm)}{sufixo}", titulo_norm))
 
 
 def combinar_palavras_bloqueadas(canal: dict) -> list[str]:
     """Combina a blacklist padrão com os termos específicos do canal sem duplicatas."""
-    base = list(PALAVRAS_BLOQUEADAS_PADRAO) if canal.get("usar_bloqueios_padrao", True) else []
+    usar_padrao = canal.get("usar_bloqueios_padrao", True)
+    base = list(PALAVRAS_BLOQUEADAS_PADRAO) if usar_padrao else []
+    eh_tv_brasil = (
+        _normalizar_texto(str(canal.get("nome") or "")) == "tv brasil"
+        or "@tvbrasil" in str(canal.get("url") or "").lower()
+    )
+    if usar_padrao and eh_tv_brasil:
+        base.extend(PALAVRAS_BLOQUEADAS_PLACAR_TV_BRASIL)
     especificas = canal.get("palavras_bloqueadas") or []
     combinadas: list[str] = []
     vistos: set[str] = set()
