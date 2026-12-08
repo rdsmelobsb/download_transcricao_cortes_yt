@@ -129,14 +129,26 @@ def montar_tags_youtube(tarefa: dict[str, Any]) -> list[str]:
     )
 
 
-def formatar_descricao_completa(tarefa: dict[str, Any]) -> str:
-    """Monta a descrição otimizada (yt-seo + capítulos + CTA Telegram só em longos)."""
+def formatar_descricao_completa(tarefa: dict[str, Any], tarefas_manifesto: Optional[list[dict[str, Any]]] = None) -> str:
+    """Monta a descrição otimizada (yt-seo + capítulos + CTA Telegram só em longos + ponte em Shorts)."""
     eh_longo = tarefa.get("tipo") == "longo"
     partes: list[str] = []
 
     topo = (tarefa.get("resumo_topo_seo") or "").strip() or (tarefa.get("titulo_capa") or "").strip()
     if topo:
         partes.append(topo)
+
+    if not eh_longo:
+        try:
+            import ponte_shorts_longos
+            lista_ref = tarefas_manifesto if tarefas_manifesto is not None else manifesto.carregar()
+            match = ponte_shorts_longos.encontrar_longo_relacionado(tarefa, lista_ref)
+            if match and match["longo"].get("youtube_video_id"):
+                lid = match["longo"]["youtube_video_id"]
+                ltitulo = (match["longo"].get("title") or "Análise completa").strip()[:70]
+                partes.append(f"{ponte_shorts_longos.MARCADOR_LINK} {ltitulo} -> https://youtu.be/{lid}")
+        except Exception:
+            pass
 
     if eh_longo:
         cta = obter_cta_telegram_longo()

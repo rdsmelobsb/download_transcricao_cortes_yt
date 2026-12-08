@@ -32,6 +32,7 @@ TEMP_DIR = BASE_DIR / "temp"
 OUTPUT_DIR = BASE_DIR / "cortes_prontos"
 ENV_FILE = BASE_DIR / ".env"
 HISTORICO_SRT_FILE = BASE_DIR / "historico_srt_analisados.txt"
+DEMANDA_FILE = TEMP_DIR / "demanda_longos.json"
 MODELO_GEMINI_PADRAO = "gemini-2.5-flash"
 NOTA_AFINIDADE_MINIMA = 85
 CATEGORIAS_EDITORIAIS_VALIDAS = {
@@ -286,6 +287,14 @@ def curar_e_renderizar_longo(
 
     candidatos: list[Path] = []
     pulados_vetados = 0
+    demanda_por_chave: dict[str, dict[str, Any]] = {}
+    if DEMANDA_FILE.exists():
+        try:
+            for d in json.loads(DEMANDA_FILE.read_text(encoding="utf-8")):
+                if d.get("chave_video"):
+                    demanda_por_chave[d["chave_video"]] = d
+        except Exception:
+            pass
     for p in candidatos_sem_longo:
         chave = manifesto.chave_video(p.name)
         if chave in vetados:
@@ -315,6 +324,16 @@ def curar_e_renderizar_longo(
                 )
             continue
         candidatos.append(p)
+
+    # Prioriza candidatos que estao no radar de demanda (ordenados por soma de views dos Shorts)
+    candidatos.sort(
+        key=lambda p: (
+            1 if manifesto.chave_video(p.name) in demanda_por_chave else 0,
+            demanda_por_chave.get(manifesto.chave_video(p.name), {}).get("views_shorts_soma", 0),
+            p.stat().st_mtime,
+        ),
+        reverse=True,
+    )
 
     print(
         f"🎞️  Curadoria de longos: {len(candidatos)} candidato(s) pendente(s) com .srt em temp/ "
@@ -350,9 +369,20 @@ def curar_e_renderizar_longo(
         print(f"🔎 Analisando candidato a vídeo longo: {video_path.name} ({int(dur_total/60)} min)")
 
         srt_resumo = _resumir_srt_para_gemini(srt_path)
+        demanda_info = demanda_por_chave.get(manifesto.chave_video(video_path.name))
+        bloco_demanda = ""
+        if demanda_info:
+            bloco_demanda = (
+                "\n### CONTEXTO DE DEMANDA (Short viral do mesmo tema)\n"
+                f"O Short \"{demanda_info.get('melhor_short_title', '')}\" teve "
+                f"{demanda_info.get('melhor_short_views', 0)} views. O público já chega com este gancho.\n"
+                "- Escolha o bloco que APROFUNDA esse mesmo assunto (o trecho do Short deve estar contido ou adjacente).\n"
+                "- O title do longo deve prometer a 'versão completa/análise' desse tema, sem repetir o título do Short.\n"
+            )
         prompt = f"""
 Você é o editor-chefe do canal Política Direta (YouTube 16:9).
 Analise a transcrição abaixo do vídeo '{video_path.name}' (duração total {int(dur_total)}s).
+{bloco_demanda}
 
 ### PORTÃO DE AFINIDADE EDITORIAL (PODER DE VETO — POLÍTICA DIRETA)
 O canal Política Direta tem público focado em **política nacional, economia real, bolso do cidadão, direitos sociais e decisões de Brasília**. Você TEM PODER DE VETO: **NUNCA aprove um vídeo longo fora da linha editorial do canal**.
@@ -502,6 +532,14 @@ TRANSCRIÇÃO:
                 "nota_afinidade": aval_editorial["nota_afinidade"],
                 "categoria_editorial": aval_editorial["categoria_editorial"],
                 "justificativa_afinidade": aval_editorial["justificativa_afinidade"],
+                "origem_demanda": (
+                    {
+                        "short_id": demanda_info["melhor_short_id"],
+                        "views": demanda_info["melhor_short_views"],
+                    }
+                    if demanda_info
+                    else None
+                ),
                 "criado_em": datetime.now().isoformat(timespec="seconds"),
             }
             tarefas_atuais = manifesto.carregar()

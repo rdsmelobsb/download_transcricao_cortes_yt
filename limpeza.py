@@ -118,6 +118,23 @@ def video_original_elegivel(
             except OSError:
                 return False, "corte_renderizado_invalido"
 
+    demanda_file = base_dir / "temp" / "demanda_longos.json"
+    if demanda_file.exists():
+        try:
+            chave = manifesto.chave_video(video_path.name)
+            demandas = json.loads(demanda_file.read_text(encoding="utf-8"))
+            em_demanda = any(d.get("chave_video") == chave for d in demandas)
+            tem_longo = any(
+                t.get("tipo") == "longo" and manifesto.chave_video(str(t.get("video_path") or "")) == chave
+                for t in tarefas
+            )
+            if em_demanda and not tem_longo:
+                idade_horas = (datetime.now().timestamp() - video_path.stat().st_mtime) / 3600.0
+                if idade_horas <= 48.0:
+                    return False, "aguardando_longo_demanda"
+        except Exception:
+            pass
+
     return True, "processado"
 
 

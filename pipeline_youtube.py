@@ -90,6 +90,7 @@ def main() -> None:
     parser.add_argument("--por-dia", type=int, default=6, help="Slots por dia na grade YouTube (padrão: 6 = 08:30, 11:30, 14:30, 17:30, 20:00, 22:30).")
     parser.add_argument("--limite", type=int, default=3, help="Máximo de uploads por execução (padrão: 3 -> 2x/dia = 6 cota diária).")
     parser.add_argument("--max-cortes", type=int, default=2, help="Máximo de cortes gerados por vídeo na curadoria IA (padrão: 2).")
+    parser.add_argument("--max-ops-ponte", type=int, default=3, help="Máximo de pontes Shorts -> Longos por execução (padrão: 3).")
     parser.add_argument("--sem-metricas", action="store_true", help="Pula a auditoria inicial de métricas.")
     parser.add_argument("--simular", action="store_true", help="Executa o upload final em modo --simular (dry-run).")
     args = parser.parse_args()
@@ -121,6 +122,15 @@ def main() -> None:
                 [py, "avaliar_metricas.py", "--silencioso"],
                 log_file,
             )
+
+        cmd_radar = [py, "ponte_shorts_longos.py", "--radar"]
+        if args.simular:
+            cmd_radar.append("--simular")
+        _executar_etapa(
+            "1.5/7 Radar de Demanda Shorts -> Longos",
+            cmd_radar,
+            log_file,
+        )
 
         _executar_etapa(
             "2/7 Monitoramento e Download de Novos Vídeos",
@@ -167,6 +177,19 @@ def main() -> None:
         _executar_etapa(
             f"6/7 Publicação e Agendamento Anti-Canibalização (YouTube, máx {args.limite})",
             cmd_pub,
+            log_file,
+        )
+
+        cmd_ponte = [
+            py, "ponte_shorts_longos.py",
+            "--aplicar",
+            "--max-ops", str(args.max_ops_ponte),
+        ]
+        if args.simular:
+            cmd_ponte.append("--simular")
+        _executar_etapa(
+            f"6.5/7 Ponte Shorts -> Longos (descrição + playlist + checklist Studio, máx {args.max_ops_ponte})",
+            cmd_ponte,
             log_file,
         )
 

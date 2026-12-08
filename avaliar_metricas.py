@@ -537,6 +537,45 @@ def salvar_relatorio_markdown(padroes: dict[str, Any], resultados: list[dict[str
         "```",
     ])
 
+    try:
+        import metricas_analytics
+        tarefas_atuais = manifesto.carregar()
+        pontes = [t for t in tarefas_atuais if isinstance(t.get("ponte_longo"), dict)]
+        longos_ids = [
+            t["youtube_video_id"] for t in tarefas_atuais
+            if t.get("tipo") == "longo" and t.get("youtube_video_id")
+        ]
+        analytics_map = metricas_analytics.consultar_analytics_videos(longos_ids)
+        confirmados = sum(1 for t in pontes if t["ponte_longo"].get("relacionado_studio") == "feito")
+        linhas.extend([
+            "",
+            "---",
+            "",
+            "## 5. Ponte Shorts → Longos",
+            "",
+            f"- **Pontes aplicadas na descrição:** `{len(pontes)}`",
+            f"- **Vídeos relacionados confirmados no Studio:** `{confirmados}/{len(pontes)}`",
+            f"- **Horas assistidas nos longos (28d, Analytics API):** `{round(sum(v['horas_assistidas'] for v in analytics_map.values()), 2)}h`"
+            + ("" if analytics_map else " *(autorize com `python metricas_analytics.py --autorizar`)*"),
+        ])
+        if pontes:
+            linhas.extend([
+                "",
+                "| Short | Views Short | Longo | Views Longo (Início → Atual) | Studio |",
+                "|---|---|---|---|---|",
+            ])
+            views_por_vid = {r["video_id"]: r["views"] for r in resultados if r.get("video_id")}
+            for t in pontes[:10]:
+                p = t["ponte_longo"]
+                sv = (t.get("metricas_yt") or {}).get("views", 0)
+                lid = p.get("longo_youtube_id", "")
+                lv_ini = p.get("views_longo_inicio", 0)
+                lv_atu = views_por_vid.get(lid, lv_ini)
+                st = "✅" if p.get("relacionado_studio") == "feito" else "⏳"
+                linhas.append(f"| `{t.get('youtube_video_id')}` | {sv} | `{lid}` | {lv_ini} → {lv_atu} | {st} |")
+    except Exception:
+        pass
+
     RELATORIO_MD.write_text("\n".join(linhas), encoding="utf-8")
     print(f"📄 Relatório Markdown atualizado: {RELATORIO_MD}")
 
