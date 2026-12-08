@@ -139,11 +139,19 @@ _SIGLAS_PERMITIDAS = {
 }
 
 
+_TERMOS_SENSACIONALISTAS_THUMB = (
+    "urgente",
+    "ao vivo",
+    "exclusivo",
+    "alerta",
+)
+
+
 def avaliar_packaging_longo(
     title: str,
     linha_principal: str,
     linha_secundaria: str,
-    selo_destaque: str = "",
+    selo_destaque: str = "",  # legado, ignorado (thumbnail usa a logo do canal)
 ) -> dict[str, Any]:
     """Avalia a qualidade de CTR do par (title × thumbnail 16:9) para vídeos longos."""
     t = (title or "").strip()
@@ -198,6 +206,17 @@ def avaliar_packaging_longo(
         vagas_thumb = [w for w in re.findall(r"[a-z]+", _normalizar(texto_thumb)) if w in VAGAS_PT]
         if vagas_thumb:
             alertas.append(("vago-thumb", f"termo genérico na thumbnail ({', '.join(sorted(set(vagas_thumb)))})"))
+
+        texto_thumb_norm = _normalizar(texto_thumb)
+        sensac = [
+            termo for termo in _TERMOS_SENSACIONALISTAS_THUMB
+            if re.search(rf"\b{re.escape(termo)}\b", texto_thumb_norm)
+        ]
+        if sensac:
+            alertas.append((
+                "sensacionalismo",
+                f"termo sensacionalista na thumbnail ({', '.join(sensac)}) — a capa já usa a logo do canal",
+            ))
 
     score = max(0, min(100, 92 - 14 * len(alertas) + 4 * len(pontos_fortes)))
     return {

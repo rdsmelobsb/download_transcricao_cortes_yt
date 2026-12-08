@@ -59,6 +59,15 @@ class TestValidadorPackagingLongo(unittest.TestCase):
         self.assertEqual(vencedor["linha_principal"], "SENADO REAGE:")
         self.assertGreaterEqual(avaliacao["score"], 85)
 
+    def test_avaliar_packaging_longo_alerta_sensacionalismo_nas_linhas(self):
+        res = vp.avaliar_packaging_longo(
+            title="Senado vota corte de R$ 70 bi nos juros em 2027?",
+            linha_principal="URGENTE: SENADO REAGE",
+            linha_secundaria="AO VIVO EM BRASÍLIA",
+        )
+        codigos = {c for c, _ in res["alertas"]}
+        self.assertIn("sensacionalismo", codigos)
+
 
 if __name__ == "__main__":
     unittest.main()

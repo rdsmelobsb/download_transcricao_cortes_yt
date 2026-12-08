@@ -52,6 +52,7 @@ class TestCuradoriaLongosOtimizacao(unittest.TestCase):
         }
         meta = curadoria_longos.selecionar_metadados_longo(dados)
         self.assertEqual(meta["linha_principal"], "SENADO REAGE:")
+        self.assertNotIn("selo_destaque", meta)
         self.assertGreaterEqual(meta["packaging_score"], 80)
         self.assertFalse(meta["texto_narracao_intro"].startswith("Olá"))
         self.assertGreaterEqual(meta["hook_score"], 72)

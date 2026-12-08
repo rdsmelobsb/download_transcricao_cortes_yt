@@ -99,7 +99,6 @@ def selecionar_metadados_longo(dados_gemini: dict[str, Any]) -> dict[str, Any]:
         opcoes_pack = [
             {
                 "title": str(dados_gemini.get("title") or "Vídeo Política Direta").strip(),
-                "selo_destaque": str(dados_gemini.get("selo_destaque") or "URGENTE").strip(),
                 "linha_principal": str(dados_gemini.get("linha_principal") or "POLÍTICA DIRETA").strip(),
                 "linha_secundaria": str(dados_gemini.get("linha_secundaria") or "VEJA OS DETALHES").strip(),
                 "titulo_capa": str(dados_gemini.get("titulo_capa") or "").strip(),
@@ -144,7 +143,6 @@ def selecionar_metadados_longo(dados_gemini: dict[str, Any]) -> dict[str, Any]:
     return {
         "title": title_final,
         "titulo_capa": str(pack_vencedor.get("titulo_capa") or dados_gemini.get("titulo_capa") or "").strip(),
-        "selo_destaque": str(pack_vencedor.get("selo_destaque") or dados_gemini.get("selo_destaque") or "URGENTE").strip(),
         "linha_principal": str(pack_vencedor.get("linha_principal") or dados_gemini.get("linha_principal") or "").strip(),
         "linha_secundaria": str(pack_vencedor.get("linha_secundaria") or dados_gemini.get("linha_secundaria") or "").strip(),
         "packaging_score": int(pack_aval["score"]),
@@ -397,10 +395,9 @@ Caso aprovado, escolha O MELHOR bloco contínuo de **8 a 15 minutos** (entre 480
 - "justificativa_afinidade": 1 frase objetiva explicando o motivo da aprovação ou veto
 - "start_hhmmss": string "HH:MM:SS" do início do bloco
 - "end_hhmmss": string "HH:MM:SS" do fim do bloco
-- "opcoes_packaging": array com 3 variações complementares de embalagem, cada uma com:
+- "opcoes_packaging": array com 3 variações complementares de embalagem (a thumbnail usa a logo oficial do canal: NÃO gere selos como URGENTE, AO VIVO, EXCLUSIVO ou ALERTA em nenhuma linha), cada uma com:
   - "title": título SEO para YouTube (máx 60 chars ideal, máx 90, PT-BR, com dado concreto ou pergunta)
-  - "selo_destaque": selo curto da thumbnail (ex: "AO VIVO", "URGENTE", "EXCLUSIVO")
-  - "linha_principal": 2-3 palavras em CAIXA ALTA para thumbnail (SEM repetir palavras do title)
+  - "linha_principal": 2-3 palavras em CAIXA ALTA para thumbnail (SEM repetir palavras do title e SEM selos sensacionalistas)
   - "linha_secundaria": frase curta de impacto entre aspas (máx 4 palavras, SEM repetir o title)
   - "titulo_capa": frase curta de impacto para capa
 - "opcoes_narracao_intro": array com 3 opções de gancho jornalístico PT-BR (18 a 35 palavras cada) com dado concreto/impacto no cidadão. PROIBIDO começar com "Olá", "Oi", "Seja bem-vindo" ou "Você está no Política Direta"
@@ -498,7 +495,6 @@ TRANSCRIÇÃO:
             gerar_thumbnail_longo.gerar_thumbnail_longo(
                 video_path=video_path,
                 timestamp_frame=min(ini_s + 20.0, fim_s - 5.0),
-                selo_destaque=meta["selo_destaque"],
                 linha_principal=meta["linha_principal"],
                 linha_secundaria=meta["linha_secundaria"],
                 output_thumb_path=thumb_out,
