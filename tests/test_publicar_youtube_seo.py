@@ -99,6 +99,86 @@ class TestPublicarYoutubeSeo(unittest.TestCase):
         self.assertNotIn("00:00", legenda)
         self.assertIn("#MathildaNews", legenda)
 
+    def test_corrigir_metadados_video_youtube_atualiza_api_e_manifesto(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        class FakeVideosApi:
+            def __init__(self):
+                self.updated_body = None
+
+            def list(self, part, id):
+                class Req:
+                    def execute(self_inner):
+                        return {
+                            "items": [
+                                {
+                                    "id": id,
+                                    "snippet": {
+                                        "title": "IMPOSTO SELETIVO: Não há aumento generalizado de impostos em 2017 #Shorts",
+                                        "description": "Entenda como funcionará a partir de 2017.",
+                                        "categoryId": "25",
+                                        "tags": ["Imposto Seletivo", "2017"],
+                                    },
+                                }
+                            ]
+                        }
+                return Req()
+
+            def update(self, part, body):
+                self.updated_body = body
+
+                class Req:
+                    def execute(self_inner):
+                        return body
+
+                return Req()
+
+        videos_api = FakeVideosApi()
+        fake_yt = type("FakeYT", (), {"videos": lambda self: videos_api})()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            manifesto_path = Path(tmpdir) / "tarefas_corte.json"
+            manifesto_path.write_text(
+                json.dumps(
+                    [
+                        {
+                            "id": "hpLExUNxpvU_1",
+                            "youtube_video_id": "qZGBwSb2Mp0",
+                            "title": "IMPOSTO SELETIVO: Não há aumento generalizado de impostos em 2017",
+                            "texto_publicacao": "Funcionará a partir de 2017.",
+                            "status": "publicado",
+                        }
+                    ],
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            with (
+                patch.object(publicar_youtube.manifesto, "TEMP_DIR", Path(tmpdir)),
+                patch.object(publicar_youtube.manifesto, "MANIFESTO_FILE", manifesto_path),
+            ):
+                res_sim = publicar_youtube.corrigir_metadados_video_youtube(
+                    "qZGBwSb2Mp0", [("2017", "2027")], simular=True, youtube_service=fake_yt
+                )
+                self.assertTrue(res_sim["simulado"])
+                self.assertIsNone(videos_api.updated_body)
+
+                res_real = publicar_youtube.corrigir_metadados_video_youtube(
+                    "qZGBwSb2Mp0", [("2017", "2027")], simular=False, youtube_service=fake_yt
+                )
+                self.assertTrue(res_real["api_atualizado"])
+                self.assertIn("2027", videos_api.updated_body["snippet"]["title"])
+                self.assertNotIn("2017", videos_api.updated_body["snippet"]["title"])
+                self.assertIn("2027", videos_api.updated_body["snippet"]["description"])
+                self.assertEqual(videos_api.updated_body["snippet"]["categoryId"], "25")
+
+                salvo = json.loads(manifesto_path.read_text(encoding="utf-8"))
+                self.assertIn("2027", salvo[0]["title"])
+                self.assertIn("2027", salvo[0]["texto_publicacao"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -89,7 +89,84 @@ def _hhmmss_para_seg(ts: str) -> float:
     return float(ts)
 
 
-def selecionar_metadados_longo(dados_gemini: dict[str, Any]) -> dict[str, Any]:
+def _extrair_data_e_ano_video(nome_arquivo: str) -> tuple[str, int]:
+    m = re.match(r"^(\d{4})(\d{2})(\d{2})_", Path(nome_arquivo).name)
+    if m:
+        ano, mes, dia = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if 2020 <= ano <= 2035 and 1 <= mes <= 12 and 1 <= dia <= 31:
+            return f"{ano:04d}-{mes:02d}-{dia:02d} (ano {ano})", ano
+    hoje = datetime.now()
+    return f"{hoje:%Y-%m-%d} (ano {hoje.year})", hoje.year
+
+
+def _preparar_inicio_e_gancho_longo(
+    srt_path: Path,
+    ini_s: float,
+    fim_s: float,
+    dados_gemini: dict[str, Any],
+) -> tuple[float, Optional[float], Optional[float]]:
+    """
+    Ajusta o início do bloco longo pulando saudações iniciais ('Oi gente...', 'Olá...')
+    e valida um teaser distinto do miolo para o gancho de abertura (evitando repetir
+    os primeiros segundos em 00:00 e 00:33).
+    """
+    try:
+        conteudo_srt = srt_path.read_text(encoding="utf-8", errors="replace")
+        segmentos = otimizador_youtube_ptbr.parse_srt_segmentos(conteudo_srt)
+    except Exception:
+        segmentos = []
+
+    novo_ini = float(ini_s)
+    if segmentos:
+        # Encontra primeiro segmento limpo no início do bloco (máx +25s)
+        idx_base = next(
+            (i for i, s in enumerate(segmentos) if s["end"] > ini_s + 0.1 and s["start"] >= ini_s - 1.0),
+            None,
+        )
+        if idx_base is not None:
+            for j in range(idx_base, min(len(segmentos), idx_base + 8)):
+                if (segmentos[j]["start"] - ini_s) > 25.0:
+                    break
+                if (fim_s - segmentos[j]["start"]) < 420.0:
+                    break
+                if not otimizador_youtube_ptbr._segmento_tem_abertura_fraca(j, segmentos):
+                    novo_ini = round(float(segmentos[j]["start"]), 3)
+                    break
+
+    gancho_ini: Optional[float] = None
+    gancho_fim: Optional[float] = None
+    g_start_raw = dados_gemini.get("gancho_start_hhmmss")
+    g_end_raw = dados_gemini.get("gancho_end_hhmmss")
+    if g_start_raw and g_end_raw:
+        try:
+            g_ini_cand = _hhmmss_para_seg(str(g_start_raw))
+            g_fim_cand = _hhmmss_para_seg(str(g_end_raw))
+            if segmentos:
+                g_ini_cand, g_fim_cand, _ = otimizador_youtube_ptbr.ajustar_limites_para_srt(
+                    g_ini_cand, g_fim_cand, segmentos, duracao_min=6.0
+                )
+            dur_g = g_fim_cand - g_ini_cand
+            if (
+                g_ini_cand >= (novo_ini + 20.0)
+                and g_fim_cand <= (fim_s - 10.0)
+                and 6.0 <= dur_g <= 15.0
+            ):
+                aval_g = otimizador_youtube_ptbr.validar_abertura_corte_srt(
+                    g_ini_cand, "", segmentos
+                )
+                if aval_g["score"] >= 80:
+                    gancho_ini = round(g_ini_cand, 3)
+                    gancho_fim = round(g_fim_cand, 3)
+        except Exception:
+            gancho_ini, gancho_fim = None, None
+
+    return novo_ini, gancho_ini, gancho_fim
+
+
+def selecionar_metadados_longo(
+    dados_gemini: dict[str, Any],
+    ano_referencia: Optional[int] = None,
+) -> dict[str, Any]:
     """
     Consolida embalagem vencedora (yt-package), narração vencedora (yt-script PT-BR),
     SEO validado (yt-seo) e capítulos brutos, com fallback total para JSON legado.
@@ -104,7 +181,9 @@ def selecionar_metadados_longo(dados_gemini: dict[str, Any]) -> dict[str, Any]:
                 "titulo_capa": str(dados_gemini.get("titulo_capa") or "").strip(),
             }
         ]
-    pack_vencedor, pack_aval = validador_packaging.selecionar_melhor_packaging_longo(opcoes_pack)
+    pack_vencedor, pack_aval = validador_packaging.selecionar_melhor_packaging_longo(
+        opcoes_pack, ano_referencia=ano_referencia
+    )
 
     opcoes_narr = dados_gemini.get("opcoes_narracao_intro")
     if isinstance(opcoes_narr, list) and opcoes_narr:
@@ -364,6 +443,7 @@ def curar_e_renderizar_longo(
         avaliados += 1
         srt_path = video_path.with_suffix(".srt")
         vid_id = _extrair_video_id(video_path.name)
+        data_video, ano_referencia = _extrair_data_e_ano_video(video_path.name)
         print(f"🔎 Analisando candidato a vídeo longo: {video_path.name} ({int(dur_total/60)} min)")
 
         srt_resumo = _resumir_srt_para_gemini(srt_path)
@@ -379,7 +459,7 @@ def curar_e_renderizar_longo(
             )
         prompt = f"""
 Você é o editor-chefe do canal Política Direta (YouTube 16:9).
-Analise a transcrição abaixo do vídeo '{video_path.name}' (duração total {int(dur_total)}s).
+Analise a transcrição abaixo do vídeo '{video_path.name}' (data de referência: {data_video}, duração total {int(dur_total)}s).
 {bloco_demanda}
 
 ### PORTÃO DE AFINIDADE EDITORIAL (PODER DE VETO — POLÍTICA DIRETA)
@@ -393,10 +473,12 @@ Caso aprovado, escolha O MELHOR bloco contínuo de **8 a 15 minutos** (entre 480
 - "nota_afinidade": inteiro de 0 a 100 avaliando rigorosamente a afinidade com o canal Política Direta
 - "categoria_editorial": exatamente uma de `"UTILIDADE_PUBLICA"`, `"ECONOMIA_BOLSO"`, `"POLITICA_BRASILIA"`, `"DIREITOS_SOCIAIS"`, `"GEOPOLITICA_BRASIL"` ou `"FORA_DO_NICHO"`
 - "justificativa_afinidade": 1 frase objetiva explicando o motivo da aprovação ou veto
-- "start_hhmmss": string "HH:MM:SS" do início do bloco
+- "start_hhmmss": string "HH:MM:SS" do início do bloco (PULE saudações iniciais como "Oi gente...", "Olá pessoal..."; comece diretamente no conteúdo)
 - "end_hhmmss": string "HH:MM:SS" do fim do bloco
+- "gancho_start_hhmmss": string "HH:MM:SS" de um teaser de 8 a 12 segundos no MIOLO do bloco (pelo menos 25s após `start_hhmmss`) com frase completa de alto impacto/dado concreto — PROIBIDO saudação ou conector
+- "gancho_end_hhmmss": string "HH:MM:SS" do fim do teaser (8 a 12s após `gancho_start_hhmmss`)
 - "opcoes_packaging": array com 3 variações complementares de embalagem (a thumbnail usa a logo oficial do canal: NÃO gere selos como URGENTE, AO VIVO, EXCLUSIVO ou ALERTA em nenhuma linha), cada uma com:
-  - "title": título SEO para YouTube (máx 60 chars ideal, máx 90, PT-BR, com dado concreto ou pergunta)
+  - "title": título SEO para YouTube (máx 60 chars ideal, máx 90, PT-BR, com dado concreto ou pergunta; corrija eventuais anos anacrônicos de transcrição STT considerando {data_video})
   - "linha_principal": 2-3 palavras em CAIXA ALTA para thumbnail (SEM repetir palavras do title e SEM selos sensacionalistas)
   - "linha_secundaria": frase curta de impacto entre aspas (máx 4 palavras, SEM repetir o title)
   - "titulo_capa": frase curta de impacto para capa
@@ -455,13 +537,17 @@ TRANSCRIÇÃO:
                 print(f"⚠️ Intervalo inválido ({ini_s}s -> {fim_s}s). Pulando...")
                 continue
 
-            meta = selecionar_metadados_longo(dados)
+            ini_s, gancho_ini, gancho_fim = _preparar_inicio_e_gancho_longo(
+                srt_path, ini_s, fim_s, dados
+            )
+            meta = selecionar_metadados_longo(dados, ano_referencia=ano_referencia)
 
             if simular:
+                inicio_cap_sim = ini_s if gancho_ini is not None else min(ini_s + 12.0, fim_s - 1.0)
                 cap_sim = otimizador_youtube_ptbr.construir_e_validar_capitulos(
                     meta["capitulos_brutos"],
-                    inicio_bloco_seg=ini_s,
-                    duracao_total_video_seg=(fim_s - ini_s) + 26.0,
+                    inicio_bloco_seg=inicio_cap_sim,
+                    duracao_total_video_seg=(fim_s - inicio_cap_sim) + 26.0,
                     offset_abertura_seg=26.0,
                 )
                 print(
@@ -482,11 +568,14 @@ TRANSCRIÇÃO:
                 texto_narracao_intro=meta["texto_narracao_intro"],
                 titulo_cartela_l1=meta["titulo_cartela_l1"],
                 titulo_cartela_l2=meta["titulo_cartela_l2"],
+                gancho_inicio_seg=gancho_ini,
+                gancho_fim_seg=gancho_fim,
             )
             video_out = render_res["video_path"]
+            inicio_conteudo_efetivo = float(render_res.get("inicio_conteudo_efetivo_seg", ini_s))
             cap_res = otimizador_youtube_ptbr.construir_e_validar_capitulos(
                 meta["capitulos_brutos"],
-                inicio_bloco_seg=ini_s,
+                inicio_bloco_seg=inicio_conteudo_efetivo,
                 duracao_total_video_seg=render_res["duracao_total_seg"],
                 offset_abertura_seg=render_res["offset_conteudo_seg"],
             )

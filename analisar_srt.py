@@ -5,8 +5,9 @@ import re
 import sys
 import unicodedata
 import warnings
+from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 from dotenv import load_dotenv
 with warnings.catch_warnings():
@@ -173,7 +174,23 @@ def carregar_diretriz_padroes_vencedores() -> str:
     return ("\n\n" + "\n\n".join(blocos) + "\n") if blocos else ""
 
 
-def carregar_prompt(video_filename: str, max_cortes: int, srt_anotado: str) -> str:
+def extrair_data_e_ano_video(nome_arquivo: str) -> tuple[str, int]:
+    """Extrai (data_iso, ano) do prefixo YYYYMMDD_ do arquivo ou usa a data atual."""
+    m = re.match(r"^(\d{4})(\d{2})(\d{2})_", Path(nome_arquivo).name)
+    if m:
+        ano, mes, dia = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if 2020 <= ano <= 2035 and 1 <= mes <= 12 and 1 <= dia <= 31:
+            return f"{ano:04d}-{mes:02d}-{dia:02d} (ano {ano})", ano
+    hoje = datetime.now()
+    return f"{hoje:%Y-%m-%d} (ano {hoje.year})", hoje.year
+
+
+def carregar_prompt(
+    video_filename: str,
+    max_cortes: int,
+    srt_anotado: str,
+    data_video: Optional[str] = None,
+) -> str:
     """Lê prompts/politica_direta.md e preenche os placeholders {{...}}."""
     if not PROMPT_FILE.exists():
         raise FileNotFoundError(
@@ -182,8 +199,10 @@ def carregar_prompt(video_filename: str, max_cortes: int, srt_anotado: str) -> s
         )
     texto = PROMPT_FILE.read_text(encoding="utf-8")
     padroes_texto = carregar_diretriz_padroes_vencedores()
+    data_ref = data_video or extrair_data_e_ano_video(video_filename)[0]
     substituicoes = {
         "{{VIDEO_FILENAME}}": video_filename,
+        "{{DATA_VIDEO}}": data_ref,
         "{{MAX_CORTES}}": str(max_cortes),
         "{{TRANSCRICAO_SRT}}": srt_anotado,
         "{{PADROES_VENCEDORES}}": padroes_texto,
@@ -193,22 +212,146 @@ def carregar_prompt(video_filename: str, max_cortes: int, srt_anotado: str) -> s
     return texto.strip()
 
 
+def _refinar_abertura_cortes_fracos(
+    cortes_normalizados: list[dict[str, Any]],
+    segmentos: list[dict[str, Any]],
+    modelo: Any,
+    limiar: int = 80,
+) -> None:
+    """
+    Ajusta o timestamp `start` via Gemini (em lote único) para cortes aprovados
+    cujos primeiros 5-8s abrem em meio de frase, saudação, conector ou preâmbulo tardio.
+    """
+    if len(segmentos) <= 1:
+        return
+
+    candidatos = []
+    for idx, c in enumerate(cortes_normalizados):
+        if c.get("status") != manifesto.STATUS_PENDENTE:
+            continue
+        aval = otimizador_youtube_ptbr.validar_abertura_corte_srt(
+            c["start"], c.get("title", ""), segmentos
+        )
+        c["abertura_score"] = aval["score"]
+        if aval["score"] >= limiar:
+            continue
+
+        janela_segs = [
+            s for s in segmentos
+            if s["start"] >= max(0.0, c["start"] - 10.0)
+            and s["start"] <= (c["end"] - 38.0)
+        ]
+        if len(janela_segs) < 2:
+            continue
+        candidatos.append((idx, c, aval, janela_segs[:25]))
+
+    if not candidatos:
+        return
+
+    itens_prompt = [
+        {
+            "indice": idx,
+            "title": c["title"],
+            "start_atual": c["start"],
+            "end_atual": c["end"],
+            "score_abertura_atual": aval["score"],
+            "alertas": [f"[{cod}] {msg}" for cod, msg in aval["alertas"]],
+            "segmentos_srt_candidatos": [
+                f"[{s['start']:.3f}s --> {s['end']:.3f}s] {s['text']}"
+                for s in janela_segs
+            ],
+        }
+        for idx, c, aval, janela_segs in candidatos
+    ]
+    prompt_abertura = (
+        "Você é o editor-chefe do canal Política Direta. Os cortes abaixo estão abrindo no meio de frase, "
+        "em saudação ou em conector burocrático antes do impacto do título.\n"
+        "Escolha um NOVO 'start' copiando LITERALMENTE um dos valores `inicio_s` entre colchetes `[inicio_s --> ...]` "
+        "da lista `segmentos_srt_candidatos` de modo que:\n"
+        "1. O corte comece numa frase completa, SEM conectores ('Outra proposta...', 'Semana de esforço...', 'Porque...') e SEM saudações ('Oi gente...').\n"
+        "2. O tema/impacto do 'title' apareça logo nos primeiros 5 segundos.\n"
+        "3. A duração restante (end_atual - novo_start) seja >= 40 segundos.\n"
+        "Retorne APENAS um array JSON com objetos {\"indice\": int, \"start\": float}.\n\n"
+        f"ITENS:\n{json.dumps(itens_prompt, ensure_ascii=False, indent=2)}"
+    )
+
+    try:
+        resp = modelo.generate_content(prompt_abertura)
+        txt = (resp.text or "").strip()
+        if txt.startswith("```"):
+            txt = re.sub(r"^```(?:json)?\s*", "", txt)
+            txt = re.sub(r"\s*```$", "", txt)
+        ajustes = json.loads(txt)
+        if isinstance(ajustes, dict) and "cortes" in ajustes:
+            ajustes = ajustes["cortes"]
+        if not isinstance(ajustes, list):
+            return
+
+        mapa_orig = {idx: (c, aval) for idx, c, aval, _ in candidatos}
+        for item in ajustes:
+            if not isinstance(item, dict) or item.get("indice") not in mapa_orig:
+                continue
+            idx = item["indice"]
+            c, aval_ant = mapa_orig[idx]
+            try:
+                novo_start_raw = round(float(item["start"]), 3)
+            except (KeyError, TypeError, ValueError):
+                continue
+
+            novo_start, novo_end, _ = otimizador_youtube_ptbr.ajustar_limites_para_srt(
+                novo_start_raw, c["end"], segmentos, duracao_min=38.0
+            )
+            if (novo_end - novo_start) < 38.0:
+                continue
+            aval_nova = otimizador_youtube_ptbr.validar_abertura_corte_srt(
+                novo_start, c.get("title", ""), segmentos
+            )
+            if aval_nova["score"] > aval_ant["score"]:
+                c["start"] = novo_start
+                c["end"] = novo_end
+                c["abertura_score"] = aval_nova["score"]
+                print(
+                    f"   🎬 Abertura 5s ajustada [{c['nome'][:28]}]: "
+                    f"start -> {novo_start:.2f}s ({aval_ant['score']}/100 -> {aval_nova['score']}/100)"
+                )
+    except Exception as e:
+        print(f"   ⚠️ Aviso: falha no refinamento de abertura 5s ({e}). Mantendo start original.")
+
+
 def _refinar_packaging_cortes_baixos(
     cortes_normalizados: list[dict[str, Any]],
     modelo: Any,
+    ano_referencia: Optional[int] = None,
     limiar: int = PACKAGING_SCORE_MINIMO_REESCRITA,
 ) -> None:
     """
-    Reescreve via Gemini (em lote único) apenas cortes aprovados com packaging_score < limiar,
-    corrigindo tamanho do título (<= 65 chars) e redundância entre título e capa.
+    Reescreve via Gemini (em lote único) apenas cortes aprovados com packaging_score < limiar
+    ou com anacronismo factual detectado (ex.: 2017 em vídeo de 2026), corrigindo título
+    (<= 52 chars base / assunto nos 40 primeiros chars mobile), capa e textos.
     """
     candidatos = []
     for idx, c in enumerate(cortes_normalizados):
         if c.get("status") != manifesto.STATUS_PENDENTE:
             continue
-        aval = validador_packaging.avaliar_par(c.get("title", ""), c.get("titulo_capa", ""))
-        if aval["score"] < limiar:
-            candidatos.append((idx, c, aval))
+        aval = validador_packaging.avaliar_par(
+            c.get("title", ""),
+            c.get("titulo_capa", ""),
+            ano_referencia=ano_referencia,
+        )
+        anac_extra: list[tuple[str, str]] = []
+        if ano_referencia is not None:
+            anac_extra.extend(
+                validador_packaging.detectar_datas_anacronicas(
+                    c.get("texto_publicacao", ""), ano_referencia
+                )
+            )
+            anac_extra.extend(
+                validador_packaging.detectar_datas_anacronicas(
+                    c.get("resumo_topo_seo", ""), ano_referencia
+                )
+            )
+        if aval["score"] < limiar or anac_extra:
+            candidatos.append((idx, c, aval, anac_extra))
 
     if not candidatos:
         return
@@ -218,20 +361,27 @@ def _refinar_packaging_cortes_baixos(
             "indice": idx,
             "title_atual": c["title"],
             "titulo_capa_atual": c["titulo_capa"],
+            "resumo_topo_atual": c.get("resumo_topo_seo", "")[:200],
+            "texto_publicacao_atual": c.get("texto_publicacao", "") if anac_extra else "",
             "score_atual": aval["score"],
-            "alertas": [f"[{cod}] {msg}" for cod, msg in aval["alertas"]],
-            "resumo_contexto": c.get("resumo_topo_seo", "")[:160],
+            "alertas": [f"[{cod}] {msg}" for cod, msg in (aval["alertas"] + anac_extra)],
         }
-        for idx, c, aval in candidatos
+        for idx, c, aval, anac_extra in candidatos
     ]
+    ano_txt = str(ano_referencia) if ano_referencia else "atual"
     prompt_refino = (
-        "Você é o editor-chefe do canal Política Direta. Reescreva APENAS 'title' e 'titulo_capa' "
+        "Você é o editor-chefe do canal Política Direta. Reescreva 'title' e 'titulo_capa' "
+        "(e corrija 'resumo_topo_seo'/'texto_publicacao' caso haja alerta de ano anacrônico) "
         "dos cortes abaixo para elevar o score de packaging (CTR) acima de 80/100.\n"
         "Regras obrigatórias:\n"
-        "1. 'title' deve ter no máximo 65 caracteres (PT-BR, dado concreto ou sujeito claro, máx. 2 palavras em CAIXA ALTA).\n"
-        "2. 'titulo_capa' deve manter um selo em CAIXA ALTA no início (ex: 'POLÊMICA:', 'UTILIDADE PÚBLICA:', 'ALERTA:') "
+        "1. 'title' deve ter NO MÁXIMO 52 caracteres (para caber em 60 no desktop com ' #Shorts'), "
+        "entregando o assunto/benefício/número principal já nos primeiros 40 caracteres (mobile) e com máx. 2 palavras em CAIXA ALTA.\n"
+        "2. Varie a estrutura e EVITE começar com '[Órgão] aprova/discute projeto que...'.\n"
+        "3. 'titulo_capa' deve manter um selo em CAIXA ALTA no início (ex: 'BOLSO DO CIDADÃO:', 'UTILIDADE PÚBLICA:', 'COBRANÇA FIRME:') "
         "seguido de frase curta (<= 6 palavras) que NÃO repita palavras relevantes do 'title'.\n"
-        "Retorne APENAS um array JSON com objetos {\"indice\": int, \"title\": str, \"titulo_capa\": str}.\n\n"
+        f"4. Se houver alerta de data anacrônica para vídeo de {ano_txt} (ex.: erro STT '2017' para regra futura de '{int(ano_txt)+1 if ano_txt.isdigit() else 2027}'), corrija o ano em todos os campos retornados.\n"
+        "Retorne APENAS um array JSON com objetos {\"indice\": int, \"title\": str, \"titulo_capa\": str} "
+        "(incluindo \"resumo_topo_seo\" e \"texto_publicacao\" apenas quando precisar corrigir ano/data).\n\n"
         f"ITENS:\n{json.dumps(itens_prompt, ensure_ascii=False, indent=2)}"
     )
 
@@ -247,18 +397,33 @@ def _refinar_packaging_cortes_baixos(
         if not isinstance(reescritos, list):
             return
 
-        mapa_orig = {idx: (c, aval) for idx, c, aval in candidatos}
+        mapa_orig = {idx: (c, aval, anac_extra) for idx, c, aval, anac_extra in candidatos}
         for item in reescritos:
             if not isinstance(item, dict) or item.get("indice") not in mapa_orig:
                 continue
             idx = item["indice"]
-            c, aval_ant = mapa_orig[idx]
+            c, aval_ant, anac_extra = mapa_orig[idx]
             novo_title = str(item.get("title") or "").strip()
             nova_capa = str(item.get("titulo_capa") or "").strip()
             if not novo_title or not nova_capa:
                 continue
-            aval_nova = validador_packaging.avaliar_par(novo_title, nova_capa)
-            if aval_nova["score"] > aval_ant["score"]:
+            aval_nova = validador_packaging.avaliar_par(
+                novo_title, nova_capa, ano_referencia=ano_referencia
+            )
+            corrigiu_anac = False
+            if anac_extra and ano_referencia is not None:
+                novo_resumo = str(item.get("resumo_topo_seo") or c.get("resumo_topo_seo") or "").strip()
+                novo_texto = str(item.get("texto_publicacao") or c.get("texto_publicacao") or "").strip()
+                anac_depois = (
+                    validador_packaging.detectar_datas_anacronicas(novo_resumo, ano_referencia)
+                    + validador_packaging.detectar_datas_anacronicas(novo_texto, ano_referencia)
+                )
+                if len(anac_depois) == 0:
+                    c["resumo_topo_seo"] = novo_resumo
+                    c["texto_publicacao"] = novo_texto
+                    corrigiu_anac = True
+
+            if aval_nova["score"] > aval_ant["score"] or corrigiu_anac:
                 c["title"] = novo_title
                 c["titulo_capa"] = nova_capa
                 seo_res = otimizador_youtube_ptbr.validar_seo_youtube(
@@ -289,10 +454,12 @@ def analisar_srt_com_gemini(
     incluindo o Portão de Afinidade Editorial com poder de veto.
     """
     conteudo_srt = srt_path.read_text(encoding="utf-8", errors="replace")
+    segmentos = otimizador_youtube_ptbr.parse_srt_segmentos(conteudo_srt)
     srt_anotado = preparar_srt_com_segundos(conteudo_srt)
     video_filename = srt_path.with_suffix(".mp4").name
+    data_video, ano_referencia = extrair_data_e_ano_video(srt_path.name)
 
-    prompt = carregar_prompt(video_filename, max_cortes, srt_anotado)
+    prompt = carregar_prompt(video_filename, max_cortes, srt_anotado, data_video=data_video)
 
     generation_config = {
         "temperature": 0.3,
@@ -329,10 +496,14 @@ def analisar_srt_com_gemini(
 
     cortes_normalizados = []
     for idx, item in enumerate(dados_ordenados, start=1):
-        start_val = round(float(item["start"]), 3)
-        end_val = round(float(item["end"]), 3)
-        if end_val <= start_val:
+        start_raw = round(float(item["start"]), 3)
+        end_raw = round(float(item["end"]), 3)
+        if end_raw <= start_raw:
             continue
+
+        start_val, end_val, _ = otimizador_youtube_ptbr.ajustar_limites_para_srt(
+            start_raw, end_raw, segmentos, duracao_min=38.0
+        )
 
         horario_padrao = HORARIOS_ESTRATEGICOS[(idx - 1) % len(HORARIOS_ESTRATEGICOS)]
         horario = str(item.get("horario_sugerido") or horario_padrao).strip()
@@ -372,6 +543,9 @@ def analisar_srt_com_gemini(
             tags_seo=item.get("tags_seo"),
             eh_longo=False,
         )
+        aval_abertura = otimizador_youtube_ptbr.validar_abertura_corte_srt(
+            start_val, title_str, segmentos
+        )
 
         cortes_normalizados.append({
             "horario_sugerido": horario,
@@ -387,6 +561,7 @@ def analisar_srt_com_gemini(
             "queries_busca": queries_busca,
             "tags_seo": seo_res["tags_limpas"],
             "seo_score": seo_res["score"],
+            "abertura_score": aval_abertura["score"],
             "nota_afinidade": nota_afin,
             "categoria_editorial": categoria,
             "justificativa_afinidade": justificativa,
@@ -394,9 +569,20 @@ def analisar_srt_com_gemini(
         })
 
     if cortes_normalizados:
-        _refinar_packaging_cortes_baixos(cortes_normalizados, modelo)
-        validador_packaging.imprimir_relatorio_lote(cortes_normalizados)
+        _refinar_abertura_cortes_fracos(cortes_normalizados, segmentos, modelo)
+        _refinar_packaging_cortes_baixos(
+            cortes_normalizados, modelo, ano_referencia=ano_referencia
+        )
+        for c in cortes_normalizados:
+            c["abertura_score"] = otimizador_youtube_ptbr.validar_abertura_corte_srt(
+                c["start"], c.get("title", ""), segmentos
+            )["score"]
+        validador_packaging.imprimir_relatorio_lote(
+            cortes_normalizados, ano_referencia=ano_referencia
+        )
+        abertura_scores = ", ".join(f"{c['abertura_score']}/100" for c in cortes_normalizados)
         seo_scores = ", ".join(f"{c['seo_score']}/100" for c in cortes_normalizados)
+        print(f"🎬 Validação Primeiros 5s (SRT): [{abertura_scores}]")
         print(f"🔎 Validação SEO PT-BR (yt-seo): [{seo_scores}]")
     return cortes_normalizados
 

@@ -339,6 +339,7 @@ def substituir_cortes_do_video(
             "nota_afinidade",
             "categoria_editorial",
             "justificativa_afinidade",
+            "abertura_score",
             "packaging_score",
             "resumo_topo_seo",
             "queries_busca",

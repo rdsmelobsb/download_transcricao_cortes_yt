@@ -68,6 +68,28 @@ class TestValidadorPackagingLongo(unittest.TestCase):
         codigos = {c for c, _ in res["alertas"]}
         self.assertIn("sensacionalismo", codigos)
 
+    def test_avaliar_par_shorts_desconta_tag_shorts_checa_mobile_e_molde_repetitivo(self):
+        # 56 chars base + 8 (" #Shorts") = 64 > 60 desktop, assunto após 40 chars, molde repetitivo
+        res_ruim = vp.avaliar_par(
+            "Câmara aprova projeto que regula o mercado das Big Techs",
+            "NOVA REGRA DIGITAL: 'MUDANÇA!'",
+        )
+        codigos_ruim = {c for c, _ in res_ruim["alertas"]}
+        self.assertIn("desktop", codigos_ruim)
+        self.assertIn("mobile-head", codigos_ruim)
+        self.assertIn("molde-repetitivo", codigos_ruim)
+        self.assertLess(res_ruim["score"], 80)
+        self.assertEqual(res_ruim["chars_yt"], 64)
+
+        # Título curto (<= 52 base -> <= 60 total), impacto nos primeiros 40 chars e dado concreto
+        res_bom = vp.avaliar_par(
+            "Big Techs reguladas: Câmara aprova nova lei",
+            "MERCADO DIGITAL: 'REGRA FIRME!'",
+        )
+        self.assertLessEqual(res_bom["chars"], vp.DESKTOP_IDEAL)
+        self.assertLessEqual(res_bom["chars_yt"], vp.DESKTOP_LIMITE_TOTAL)
+        self.assertGreaterEqual(res_bom["score"], 85)
+
 
 if __name__ == "__main__":
     unittest.main()

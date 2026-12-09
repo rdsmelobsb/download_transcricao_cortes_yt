@@ -532,6 +532,46 @@ class TestCuradoriaLongosOtimizacao(unittest.TestCase):
             self.assertEqual(gerados, 0)
             self.assertIn("já possuem longo: 1", buf.getvalue().lower())
 
+    def test_preparar_inicio_e_gancho_longo_pula_saudacao_e_valida_teaser(self):
+        srt_txt = (
+            "1\n00:00:00,000 --> 00:00:05,000\n"
+            "Oi gente, tudo bem? Começando mais um vídeo.\n\n"
+            "2\n00:00:05,000 --> 00:00:18,000\n"
+            "O fim da escala 6x1 já está na Constituição e muda suas folgas.\n\n"
+            "3\n00:02:00,000 --> 00:02:10,000\n"
+            "O salário não pode ser reduzido e a hora extra sobe de valor.\n"
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            srt_p = Path(tmpdir) / "teste.srt"
+            srt_p.write_text(srt_txt, encoding="utf-8")
+
+            ini, g_ini, g_fim = curadoria_longos._preparar_inicio_e_gancho_longo(
+                srt_p,
+                0.0,
+                600.0,
+                {
+                    "gancho_start_hhmmss": "00:02:00",
+                    "gancho_end_hhmmss": "00:02:10",
+                },
+            )
+            self.assertEqual(ini, 5.0)
+            self.assertEqual(g_ini, 120.0)
+            self.assertEqual(g_fim, 130.0)
+
+            # Se gancho apontar para saudação ou início próximo demais (<20s), cai no fallback None
+            ini2, g_ini2, g_fim2 = curadoria_longos._preparar_inicio_e_gancho_longo(
+                srt_p,
+                0.0,
+                600.0,
+                {
+                    "gancho_start_hhmmss": "00:00:00",
+                    "gancho_end_hhmmss": "00:00:10",
+                },
+            )
+            self.assertEqual(ini2, 5.0)
+            self.assertIsNone(g_ini2)
+            self.assertIsNone(g_fim2)
+
 
 if __name__ == "__main__":
     unittest.main()

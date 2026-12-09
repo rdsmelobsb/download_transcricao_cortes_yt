@@ -24,6 +24,12 @@ MODELOS_WHISPER = {
     "large", "large-v1", "large-v2", "large-v3", "large-v3-turbo", "turbo"
 }
 
+INITIAL_PROMPT_PTBR = (
+    "Noticiário político brasileiro em 2026 e 2027: Reforma Tributária, "
+    "Imposto Seletivo, Câmara dos Deputados, Senado Federal, STF, ENEM, "
+    "Big Techs, escala 6x1, escala 5x2, CLT, INSS, PEC, IBGE, BNDES."
+)
+
 
 def _gpu_cuda_disponivel() -> bool:
     try:
@@ -111,6 +117,7 @@ def transcrever_video(modelo, video: Path, modelo_nome: str, indice: int = 1, to
         str(video),
         language="pt",
         task="transcribe",
+        initial_prompt=INITIAL_PROMPT_PTBR,
         verbose=True,   # mostra cada segmento transcrito em tempo real
         fp16=usar_fp16,
     )

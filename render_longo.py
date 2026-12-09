@@ -184,10 +184,13 @@ def renderizar_video_longo_com_metadados(
     titulo_cartela_l2: str,
     incluir_gancho: bool = True,
     segundos_gancho: float = 12.0,
+    gancho_inicio_seg: Optional[float] = None,
+    gancho_fim_seg: Optional[float] = None,
 ) -> dict[str, Any]:
     """
     Renderiza um vídeo longo completo de 8 a 15 minutos seguindo a estrutura jornalística
-    e retorna {'video_path': Path, 'offset_conteudo_seg': float, 'duracao_total_seg': float}.
+    sem repetir a abertura após a vinheta, e retorna:
+    {'video_path': Path, 'offset_conteudo_seg': float, 'duracao_total_seg': float, 'inicio_conteudo_efetivo_seg': float}.
     """
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     TEMP_DIR.mkdir(parents=True, exist_ok=True)
@@ -195,14 +198,31 @@ def renderizar_video_longo_com_metadados(
     partes_abertura: list[Path] = []
     partes_para_concatenar: list[Path] = []
     temporarios_execucao: list[Path] = []
+    inicio_conteudo_efetivo = float(inicio_seg)
 
     try:
-        # 1. Gancho inicial (se ativado)
+        # 1. Gancho inicial (se ativado) — nunca duplica os primeiros segundos no bloco principal
         if incluir_gancho:
             gancho_path = TEMP_DIR / f"gancho_{nome_identificador}.mp4"
             temporarios_execucao.append(gancho_path)
-            print(f"🎬 [1/4] Extraindo gancho de impacto ({segundos_gancho}s)...")
-            cortar_trecho_video(video_fonte, inicio_seg, inicio_seg + segundos_gancho, gancho_path)
+            tem_teaser_distinto = (
+                gancho_inicio_seg is not None
+                and gancho_fim_seg is not None
+                and gancho_fim_seg > gancho_inicio_seg
+                and gancho_inicio_seg >= (inicio_seg + 20.0)
+                and gancho_fim_seg <= fim_seg
+            )
+            if tem_teaser_distinto:
+                g_ini = float(gancho_inicio_seg)  # type: ignore[arg-type]
+                g_fim = float(gancho_fim_seg)     # type: ignore[arg-type]
+                print(f"🎬 [1/4] Extraindo gancho teaser do miolo ({g_fim - g_ini:.1f}s em {g_ini:.1f}s)...")
+            else:
+                g_ini = float(inicio_seg)
+                g_fim = min(float(inicio_seg) + float(segundos_gancho), float(fim_seg) - 1.0)
+                inicio_conteudo_efetivo = g_fim
+                print(f"🎬 [1/4] Extraindo gancho inicial ({g_fim - g_ini:.1f}s; bloco principal segue de {inicio_conteudo_efetivo:.1f}s)...")
+
+            cortar_trecho_video(video_fonte, g_ini, g_fim, gancho_path)
             partes_abertura.append(gancho_path)
             partes_para_concatenar.append(gancho_path)
 
@@ -231,10 +251,10 @@ def renderizar_video_longo_com_metadados(
         offset_conteudo_seg = round(sum(medir_duracao_segundos(p) for p in partes_abertura), 2)
 
         # 4. Bloco principal de conteúdo
-        print(f"📹 [3/4] Extraindo bloco principal ({int((fim_seg - inicio_seg)/60)} minutos)...")
+        print(f"📹 [3/4] Extraindo bloco principal ({int((fim_seg - inicio_conteudo_efetivo)/60)} minutos)...")
         bloco_principal = TEMP_DIR / f"conteudo_{nome_identificador}.mp4"
         temporarios_execucao.append(bloco_principal)
-        cortar_trecho_video(video_fonte, inicio_seg, fim_seg, bloco_principal)
+        cortar_trecho_video(video_fonte, inicio_conteudo_efetivo, fim_seg, bloco_principal)
         partes_para_concatenar.append(bloco_principal)
 
         # 5. Vinheta de Encerramento (se existir)
@@ -254,6 +274,7 @@ def renderizar_video_longo_com_metadados(
             "video_path": video_saida,
             "offset_conteudo_seg": offset_conteudo_seg,
             "duracao_total_seg": duracao_total_seg,
+            "inicio_conteudo_efetivo_seg": round(inicio_conteudo_efetivo, 3),
         }
     finally:
         for tmp in temporarios_execucao:
@@ -273,6 +294,8 @@ def renderizar_video_longo(
     titulo_cartela_l2: str,
     incluir_gancho: bool = True,
     segundos_gancho: float = 12.0,
+    gancho_inicio_seg: Optional[float] = None,
+    gancho_fim_seg: Optional[float] = None,
 ) -> Path:
     """Wrapper retrocompatível que retorna apenas o Path do vídeo renderizado."""
     res = renderizar_video_longo_com_metadados(
@@ -285,6 +308,8 @@ def renderizar_video_longo(
         titulo_cartela_l2=titulo_cartela_l2,
         incluir_gancho=incluir_gancho,
         segundos_gancho=segundos_gancho,
+        gancho_inicio_seg=gancho_inicio_seg,
+        gancho_fim_seg=gancho_fim_seg,
     )
     return res["video_path"]
 

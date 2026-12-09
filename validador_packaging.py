@@ -12,9 +12,61 @@ import re
 import unicodedata
 from typing import Any, Optional
 
-DESKTOP_IDEAL = 65
-MOBILE_HEAD = 42
+DESKTOP_LIMITE_TOTAL = 60
+SHORTS_SUFIXO_LEN = 8  # " #Shorts"
+DESKTOP_IDEAL = DESKTOP_LIMITE_TOTAL - SHORTS_SUFIXO_LEN  # 52 chars base -> <= 60 com " #Shorts"
+MOBILE_HEAD = 40
 LIMITE_SHORTS = 92  # Deixa margem para " #Shorts" (8 chars) caber nos 100 do YouTube
+
+_PREAMBULO_INSTITUCIONAL_TITULO = {
+    "camara", "senado", "governo", "congresso", "comissao", "plenario",
+    "aprova", "discute", "debate", "avanca", "vota", "analisa", "anuncia",
+    "projeto", "proposta", "texto", "medida", "novas", "regras", "regra",
+    "brasil", "brasilia", "pais", "hoje", "agora",
+}
+
+_PADRAO_MOLDE_REPETITIVO = re.compile(
+    r"^(?:c[aâ]mara|senado|governo|congresso|comiss[aã]o|plen[aá]rio)\s+"
+    r"(?:aprova|discute|debate|avan[cç]a|vota|analisa|anuncia)\s+"
+    r"(?:projeto|proposta|texto|medida|novas?\s+regras?)\b",
+    re.I,
+)
+
+_TERMOS_CONCRETO_IMPACTO = re.compile(
+    r"\b(sal[aá]rio|imposto|impostos|gratuit[oa]|gr[aá]tis|folga|folgas|bolso|"
+    r"corte|aumento|multa|isent[oa]|isen[cç][aã]o|garantid[oa]|taxa|proibid[oa]|"
+    r"emprego|empregos|cr[eé]dito|juros|aposentadoria|inss|pix|desconto|"
+    r"aux[ií]lio|renda|piso|reajuste|dinheiro|conta|pagar|custa)\b",
+    re.I,
+)
+
+_CUES_FUTURO_REGRA = re.compile(
+    r"\b(a\s+partir\s+de|em\s+vigor|entra\s+em\s+vigor|passa\s+a\s+valer|"
+    r"vai\s+valer|novo\s+imposto|nova\s+regra|reforma\s+tribut[aá]ria|"
+    r"imposto\s+seletivo|ter[aá]|haver[aá]|funcion[aá]r?[aá]|"
+    r"n[aã]o\s+h[aá]\s+aumento|previst[oa]\s+para|or[cç]amento|"
+    r"transi[cç][aã]o|come[cç]a\s+em|cobran[cç]a\s+d[eo]ss?[ae])\b",
+    re.I,
+)
+
+_CUES_HISTORICO_IMEDIATO = re.compile(
+    r"(?:desde|aprovad[oa]\s+em|criad[oa]\s+em|promulgad[oa]\s+em|"
+    r"lei\s+de|reforma\s+(?:trabalhista\s+)?de|emenda\s+de|entre\s+\d{4}\s+e)\s*$",
+    re.I,
+)
+
+_PENALIDADES_PACKAGING = {
+    "tamanho": 25,
+    "desktop": 22,
+    "mobile-head": 14,
+    "duplicado": 18,
+    "data-anacronica": 28,
+    "molde-repetitivo": 10,
+    "sem-concreto": 10,
+    "caps": 12,
+    "vago": 14,
+    "capa-longa": 10,
+}
 
 STOPWORDS_PT = {
     "a", "as", "o", "os", "um", "uma", "uns", "umas", "de", "da", "do", "das", "dos",
@@ -47,45 +99,121 @@ def _extrair_corpo_capa(titulo_capa: str) -> str:
     return re.sub(r"^[A-ZÀ-Ú\s]{3,28}:\s*", "", titulo_capa.strip()).strip(" '\"")
 
 
-def avaliar_par(title: str, titulo_capa: Optional[str] = None) -> dict[str, Any]:
+def detectar_datas_anacronicas(texto: str, ano_referencia: int) -> list[tuple[str, str]]:
+    """
+    Detecta anos passados (ex.: 2017 em vídeo de 2026) usados com verbos ou regras de futuro,
+    sinalizando possível erro fonético de transcrição (STT) como 2017 <-> 2027.
+    """
+    txt = (texto or "").strip()
+    if not txt or ano_referencia < 2020:
+        return []
+
+    alertas: list[tuple[str, str]] = []
+    anos_vistos: set[int] = set()
+    for match in re.finditer(r"\b(20\d{2})\b", txt):
+        ano = int(match.group(1))
+        if ano < 2010 or ano > (ano_referencia - 2) or ano in anos_vistos:
+            continue
+
+        ini = match.start()
+        fim = match.end()
+        prefixo_imediato = txt[max(0, ini - 38):ini]
+        if _CUES_HISTORICO_IMEDIATO.search(prefixo_imediato):
+            continue
+
+        janela = txt[max(0, ini - 80):min(len(txt), fim + 80)]
+        if _CUES_FUTURO_REGRA.search(janela):
+            anos_vistos.add(ano)
+            alertas.append((
+                "data-anacronica",
+                f"ano {ano} parece anacrônico para vídeo de {ano_referencia} (possível erro STT para {ano_referencia + 1}?)",
+            ))
+
+    return alertas
+
+
+def avaliar_par(
+    title: str,
+    titulo_capa: Optional[str] = None,
+    incluir_sufixo_shorts: bool = True,
+    ano_referencia: Optional[int] = None,
+) -> dict[str, Any]:
     """
     Avalia a qualidade de CTR do par (title, titulo_capa) e retorna:
-    {score (0-100), chars, alertas [(codigo, msg)], pontos_fortes [msg]}.
+    {score (0-100), chars, chars_yt, alertas [(codigo, msg)], pontos_fortes [msg]}.
     """
     t = (title or "").strip()
     n = len(t)
+    tem_tag_shorts = "#shorts" in t.lower()
+    chars_yt = n + (SHORTS_SUFIXO_LEN if (incluir_sufixo_shorts and not tem_tag_shorts) else 0)
     alertas: list[tuple[str, str]] = []
     pontos_fortes: list[str] = []
 
-    # 1. Tamanho do título
+    # 1. Tamanho do título (desktop <= 60 chars contando " #Shorts")
     if n > LIMITE_SHORTS:
         alertas.append(("tamanho", f"{n} chars — excede margem segura de {LIMITE_SHORTS} (+ '#Shorts' <= 100)"))
-    elif n > DESKTOP_IDEAL:
-        alertas.append(("desktop", f"{n} chars — busca desktop pode truncar após ~{DESKTOP_IDEAL} chars"))
+    elif chars_yt > DESKTOP_LIMITE_TOTAL:
+        extra_msg = f" (+8 '#Shorts' = {chars_yt})" if (incluir_sufixo_shorts and not tem_tag_shorts) else ""
+        alertas.append((
+            "desktop",
+            f"{n} chars{extra_msg} — excede {DESKTOP_LIMITE_TOTAL} chars na busca desktop (alvo <= {DESKTOP_IDEAL})",
+        ))
     else:
-        pontos_fortes.append(f"{n} chars (cabe inteiro na busca desktop)")
+        pontos_fortes.append(f"{chars_yt} chars totais (cabe inteiro na busca desktop)")
 
-    # 2. Excesso de CAIXA ALTA
+    # 1b. Cabeça mobile (assunto concreto nos primeiros 40 caracteres)
+    if n > MOBILE_HEAD:
+        cabeca = t[:MOBILE_HEAD]
+        if n > MOBILE_HEAD and t[MOBILE_HEAD - 1].isalnum() and t[MOBILE_HEAD].isalnum():
+            cabeca = re.sub(r"\S+$", "", cabeca).strip()
+        tokens_cabeca = [
+            w for w in _palavras_relevantes(cabeca)
+            if w not in _PREAMBULO_INSTITUCIONAL_TITULO
+        ]
+        tem_num_cabeca = bool(re.search(r"\d", cabeca))
+        if not tem_num_cabeca and len(tokens_cabeca) < 2:
+            alertas.append((
+                "mobile-head",
+                f"assunto/benefício principal fica após os {MOBILE_HEAD} primeiros chars no feed mobile",
+            ))
+
+    # 2. Molde repetitivo institucional
+    if _PADRAO_MOLDE_REPETITIVO.search(t):
+        alertas.append((
+            "molde-repetitivo",
+            "evite repetir '[Órgão] + [verbo] + [projeto/proposta]'; comece pelo benefício, número ou conflito",
+        ))
+
+    # 3. Excesso de CAIXA ALTA
     palavras_caps = [w.strip(".,!?:;'\"()") for w in t.split() if len(w.strip(".,!?:;'\"()")) > 2]
-    caps = [w for w in palavras_caps if w.isupper() and w not in {"STF", "PGR", "PEC", "INSS", "MEI", "PIX", "EAD", "CPF", "SUS", "AGU", "EBC", "ONU", "COP", "CPI", "BNDES", "IBGE", "PIB", "BC", "PF", "PM", "DF", "RJ", "SP", "MG", "RS"}]
+    caps = [w for w in palavras_caps if w.isupper() and w not in _SIGLAS_PERMITIDAS]
     if len(caps) > 3:
         alertas.append(("caps", f"{len(caps)} palavras em CAIXA ALTA — use no máximo 2 para destaque"))
     elif 1 <= len(caps) <= 2:
         pontos_fortes.append(f"ênfase equilibrada ({len(caps)} palavra(s) em caixa alta)")
 
-    # 3. Palavras vagas/clickbait vazio
+    # 4. Palavras vagas/clickbait vazio
     vagas = [w for w in re.findall(r"[a-z]+", _normalizar(t)) if w in VAGAS_PT]
     if vagas:
         alertas.append(("vago", f"termo genérico ({', '.join(sorted(set(vagas)))}) — troque por dado concreto"))
 
-    # 4. Números / concretude / pergunta
+    # 5. Números / concretude / pergunta
     nums = re.findall(r"(?:R\$\s*)?\d[\d.,]*%?", t)
     if nums:
         pontos_fortes.append(f"traz dado concreto ({', '.join(nums[:2])})")
     if t.endswith("?"):
         pontos_fortes.append("usa pergunta aberta que gera curiosidade")
+    if not nums and not t.endswith("?") and not _TERMOS_CONCRETO_IMPACTO.search(t):
+        alertas.append((
+            "sem-concreto",
+            "falta número, data, pergunta ou consequência prática no bolso/rotina",
+        ))
 
-    # 5. Complementaridade Título vs Capa (principal regra do yt-package)
+    # 6. Coerência temporal (quando ano de referência é informado)
+    if ano_referencia is not None:
+        alertas.extend(detectar_datas_anacronicas(t, ano_referencia))
+
+    # 7. Complementaridade Título vs Capa (principal regra do yt-package)
     if titulo_capa:
         corpo_capa = _extrair_corpo_capa(titulo_capa)
         tw = set(_palavras_relevantes(t))
@@ -107,24 +235,37 @@ def avaliar_par(title: str, titulo_capa: Optional[str] = None) -> dict[str, Any]
         elif qtd_palavras_capa > 0:
             pontos_fortes.append(f"capa curta e legível ({qtd_palavras_capa} palavras)")
 
-    score = max(0, min(100, 92 - 14 * len(alertas) + 4 * len(pontos_fortes)))
+    penalidade = sum(_PENALIDADES_PACKAGING.get(cod, 14) for cod, _ in alertas)
+    bonus = min(9, 3 * len(pontos_fortes))
+    score = max(0, min(100, 90 - penalidade + bonus))
     return {
         "title": t,
         "chars": n,
+        "chars_yt": chars_yt,
         "score": score,
         "alertas": alertas,
         "pontos_fortes": pontos_fortes,
     }
 
 
-def imprimir_relatorio_lote(cortes: list[dict[str, Any]]) -> None:
+def imprimir_relatorio_lote(
+    cortes: list[dict[str, Any]],
+    ano_referencia: Optional[int] = None,
+) -> None:
     """Imprime um resumo compacto do score de packaging (CTR) dos cortes analisados."""
     print("🎯 Validação de Packaging (Título × Capa — yt-package PT-BR):")
     for c in cortes:
-        r = avaliar_par(c.get("title", ""), c.get("titulo_capa", ""))
+        r = avaliar_par(
+            c.get("title", ""),
+            c.get("titulo_capa", ""),
+            ano_referencia=ano_referencia,
+        )
         c["packaging_score"] = r["score"]
         selo = "🟢" if r["score"] >= 80 else "🟡" if r["score"] >= 65 else "🔴"
-        print(f"   {selo} [{c.get('horario_sugerido', '--:--')}] Score {r['score']:>3}/100 ({r['chars']} chars) | {c.get('title', '')[:58]}")
+        print(
+            f"   {selo} [{c.get('horario_sugerido', '--:--')}] Score {r['score']:>3}/100 "
+            f"({r['chars']}ch / yt={r['chars_yt']}ch) | {c.get('title', '')[:58]}"
+        )
         for cod, msg in r["alertas"]:
             print(f"       ⚠️  [{cod}] {msg}")
 
@@ -152,6 +293,7 @@ def avaliar_packaging_longo(
     linha_principal: str,
     linha_secundaria: str,
     selo_destaque: str = "",  # legado, ignorado (thumbnail usa a logo do canal)
+    ano_referencia: Optional[int] = None,
 ) -> dict[str, Any]:
     """Avalia a qualidade de CTR do par (title × thumbnail 16:9) para vídeos longos."""
     t = (title or "").strip()
@@ -182,6 +324,9 @@ def avaliar_packaging_longo(
         pontos_fortes.append(f"traz dado concreto ({', '.join(nums[:2])})")
     if t.endswith("?"):
         pontos_fortes.append("usa pergunta aberta que gera curiosidade")
+
+    if ano_referencia is not None:
+        alertas.extend(detectar_datas_anacronicas(t, ano_referencia))
 
     texto_thumb = f"{(linha_principal or '').strip()} {(linha_secundaria or '').strip()}".strip()
     if texto_thumb:
@@ -230,6 +375,7 @@ def avaliar_packaging_longo(
 
 def selecionar_melhor_packaging_longo(
     opcoes: list[dict[str, Any]],
+    ano_referencia: Optional[int] = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Seleciona a opção de (title × thumbnail) com maior score de packaging longo."""
     if not opcoes:
@@ -241,6 +387,7 @@ def selecionar_melhor_packaging_longo(
         melhor_opcao.get("linha_principal", ""),
         melhor_opcao.get("linha_secundaria", ""),
         melhor_opcao.get("selo_destaque", ""),
+        ano_referencia=ano_referencia,
     )
     for op in opcoes[1:]:
         aval = avaliar_packaging_longo(
@@ -248,6 +395,7 @@ def selecionar_melhor_packaging_longo(
             op.get("linha_principal", ""),
             op.get("linha_secundaria", ""),
             op.get("selo_destaque", ""),
+            ano_referencia=ano_referencia,
         )
         if aval["score"] > melhor_aval["score"]:
             melhor_opcao = op

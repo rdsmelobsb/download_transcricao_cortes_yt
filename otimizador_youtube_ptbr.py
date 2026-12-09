@@ -355,3 +355,294 @@ def selecionar_melhor_narracao_ptbr(candidatos: list[str]) -> tuple[str, dict[st
             melhor_texto = cand
             melhor_rel = rel
     return melhor_texto, melhor_rel
+
+
+_PADRAO_SRT_TEMPO = re.compile(
+    r"(\d{1,2}:\d{2}:\d{2}[,\.]\d{3})\s*-->\s*(\d{1,2}:\d{2}:\d{2}[,\.]\d{3})"
+)
+
+_PADRAO_SAUDACAO_SRT = re.compile(
+    r"^(?:oi[,!\s]+(?:gente|pessoal|galera|amigos|todos)|"
+    r"ol[aá][,!\s]|bom\s+dia[,!\s]|boa\s+tarde[,!\s]|boa\s+noite[,!\s]|"
+    r"seja(?:m)?\s+bem[- ]vind[oa]s?|voc[eê]\s+est[aá]\s+no\s+pol[ií]tica\s+direta)\b",
+    re.I,
+)
+
+_PADRAO_CONECTOR_BUROCRATICO_SRT = re.compile(
+    r"^(?:outr[oa]\s+(?:proposta|projeto|pauta|assunto|ponto|medida|tema|quest[aã]o|mat[eé]ria)\b|"
+    r"(?:em|na)\s+pauta\s+(?:no|na|do|da)\s+(?:plen[aá]rio|c[aâ]mara|senado|comiss[aã]o)\b|"
+    r"semana\s+de\s+esfor[cç]o\s+concentrado\b|"
+    r"dando\s+sequ[eê]ncia\b|"
+    r"passando\s+(?:para|ao|a)\s+(?:pr[oó]ximo|outro)\b|"
+    r"tamb[eé]m\s+foi\s+aprovad[oa]\b|"
+    r"j[aá]\s+foi\s+aprovad[oa]\b|"
+    r"como\s+eu\s+(?:disse|falei|vinha\s+dizendo)\b|"
+    r"voltando\s+ao\s+assunto\b|"
+    r"agora,\s+[A-ZÀ-Úa-zà-ú]+,\s+a\s+gente\b|"
+    r"a\s+gente\s+est[aá]\s+falando\s+sobre\b|"
+    r"n[oó]s\s+vamos\s+(?:falar|tratar)\s+(?:agora\s+)?(?:sobre|de)\b|"
+    r"e\s+por\s+falar\s+em\b)",
+    re.I,
+)
+
+_PADRAO_CONTINUACAO_SINTATICA_SRT = re.compile(
+    r"^(?:porque|quando|que|e|mas|ent[aã]o|por[eé]m|contudo|todavia|portanto|"
+    r"assim|onde|cujo|cuja|a\s+qual|o\s+qual|no\s+qual|na\s+qual|para\s+que|"
+    r"afinal\s+de\s+contas|ou\s+seja|isto\s+[eé]|al[eé]m\s+disso|por\s+outro\s+lado|"
+    r"nesse\s+sentido|diante\s+disso)\b",
+    re.I,
+)
+
+_TOKENS_INSTITUCIONAIS_GENERICOS = {
+    "camara", "senado", "governo", "congresso", "brasil", "brasilia",
+    "projeto", "proposta", "texto", "medida", "lei", "pec", "pl",
+    "deputados", "senadores", "ministro", "presidente", "plenário", "plenario",
+    "comissao", "debate", "votacao", "aprova", "aprovado", "discute",
+}
+
+
+def parse_srt_segmentos(conteudo_srt: str) -> list[dict[str, Any]]:
+    """Extrai segmentos [{'index', 'start', 'end', 'text'}] de um arquivo .srt bruto."""
+    segmentos: list[dict[str, Any]] = []
+    if not conteudo_srt:
+        return segmentos
+
+    linhas = conteudo_srt.replace("\r\n", "\n").replace("\r", "\n").splitlines()
+    i = 0
+    while i < len(linhas):
+        linha = linhas[i].strip()
+        m = _PADRAO_SRT_TEMPO.search(linha)
+        if not m:
+            i += 1
+            continue
+
+        ini_seg = round(_parse_ts_seg(m.group(1)), 3)
+        fim_seg = round(_parse_ts_seg(m.group(2)), 3)
+        i += 1
+        textos: list[str] = []
+        while i < len(linhas) and linhas[i].strip():
+            # Se vier outro timestamp colado sem linha em branco, interrompe
+            if _PADRAO_SRT_TEMPO.search(linhas[i]):
+                break
+            textos.append(linhas[i].strip())
+            i += 1
+
+        texto_unido = re.sub(r"\s+", " ", " ".join(textos)).strip()
+        if fim_seg > ini_seg and texto_unido:
+            segmentos.append({
+                "index": len(segmentos),
+                "start": ini_seg,
+                "end": fim_seg,
+                "text": texto_unido,
+            })
+
+    return segmentos
+
+
+def _eh_continuacao_segmento(idx: int, segmentos: list[dict[str, Any]]) -> bool:
+    """Indica se o segmento idx parece continuar uma frase anterior interrompida."""
+    if idx < 0 or idx >= len(segmentos):
+        return False
+    texto = segmentos[idx]["text"].lstrip(" \"'(-—–")
+    if not texto:
+        return False
+
+    if _PADRAO_CONTINUACAO_SINTATICA_SRT.search(texto):
+        return True
+
+    if idx > 0:
+        prev_txt = segmentos[idx - 1]["text"].rstrip(" \"')")
+        prev_terminou_frase = bool(re.search(r"[.!?…:]$", prev_txt))
+        comeca_minuscula = texto[0].islower()
+        if comeca_minuscula and not prev_terminou_frase:
+            return True
+
+    return False
+
+
+def _segmento_tem_abertura_fraca(idx: int, segmentos: list[dict[str, Any]]) -> bool:
+    """Retorna True se o segmento inicia em continuação, saudação ou conector burocrático."""
+    if idx < 0 or idx >= len(segmentos):
+        return False
+    txt = segmentos[idx]["text"].strip()
+    if _eh_continuacao_segmento(idx, segmentos):
+        return True
+    if _PADRAO_SAUDACAO_SRT.search(txt):
+        return True
+    if _PADRAO_CONECTOR_BUROCRATICO_SRT.search(txt):
+        return True
+    return False
+
+
+def ajustar_limites_para_srt(
+    start: float,
+    end: float,
+    segmentos: list[dict[str, Any]],
+    duracao_min: float = 40.0,
+) -> tuple[float, float, bool]:
+    """
+    Alinha (start, end) às fronteiras reais do SRT sem decepar palavras ou frases.
+    Se o início cair em continuação sintática, saudação ou conector burocrático,
+    busca o primeiro segmento limpo próximo mantendo duração >= duracao_min.
+    """
+    if not segmentos or end <= start:
+        return round(start, 3), round(end, 3), False
+
+    # 1. Localiza segmento correspondente a `start`
+    idx_start = 0
+    encontrado = False
+    for i, seg in enumerate(segmentos):
+        if seg["start"] <= start < seg["end"]:
+            encontrado = True
+            # Se caiu no meio/fim do segmento (>1.2s após início), avança ao próximo se couber
+            if (start - seg["start"]) > 1.2 and (i + 1) < len(segmentos):
+                prox = segmentos[i + 1]
+                if (end - prox["start"]) >= duracao_min:
+                    idx_start = i + 1
+                else:
+                    idx_start = i
+            else:
+                idx_start = i
+            break
+
+    if not encontrado:
+        idx_start = min(
+            range(len(segmentos)),
+            key=lambda i: abs(segmentos[i]["start"] - start),
+        )
+
+    # 2. Se o segmento escolhido abre mal, avança até achar frase autocontida (máx +18s)
+    idx_escolhido = idx_start
+    if _segmento_tem_abertura_fraca(idx_start, segmentos):
+        achou_frente = False
+        for j in range(idx_start + 1, min(len(segmentos), idx_start + 10)):
+            if (segmentos[j]["start"] - segmentos[idx_start]["start"]) > 18.0:
+                break
+            if (end - segmentos[j]["start"]) < duracao_min:
+                break
+            if not _segmento_tem_abertura_fraca(j, segmentos):
+                idx_escolhido = j
+                achou_frente = True
+                break
+
+        # Fallback: checa 1 segmento para trás se abrir frase completa (<= 5s antes)
+        if not achou_frente and idx_start > 0:
+            ant = segmentos[idx_start - 1]
+            if (segmentos[idx_start]["start"] - ant["start"]) <= 5.0 and not _segmento_tem_abertura_fraca(idx_start - 1, segmentos):
+                idx_escolhido = idx_start - 1
+
+    novo_start = float(segmentos[idx_escolhido]["start"])
+
+    # 3. Alinha `end` à fronteira de fechamento de segmento SRT
+    novo_end = float(end)
+    for k, seg in enumerate(segmentos):
+        if seg["start"] < end < seg["end"]:
+            if (seg["end"] - end) <= 3.0:
+                novo_end = float(seg["end"])
+            elif k > 0 and (segmentos[k - 1]["end"] - novo_start) >= duracao_min:
+                novo_end = float(segmentos[k - 1]["end"])
+            break
+
+    if novo_end <= novo_start:
+        novo_start = round(start, 3)
+        novo_end = round(end, 3)
+        return novo_start, novo_end, False
+
+    novo_start = round(novo_start, 3)
+    novo_end = round(novo_end, 3)
+    alterado = abs(novo_start - start) > 0.05 or abs(novo_end - end) > 0.05
+    return novo_start, novo_end, alterado
+
+
+def validar_abertura_corte_srt(
+    start: float,
+    title: str,
+    segmentos: list[dict[str, Any]],
+    janela_gancho_seg: float = 6.0,
+) -> dict[str, Any]:
+    """
+    Avalia os primeiros 5-8 segundos falados de um corte usando o SRT real.
+    Detecta meio de frase, conectores burocráticos, saudações e entrega tardia do tema.
+    """
+    if not segmentos:
+        return {"score": 100, "ok": True, "primeira_fala": "", "alertas": []}
+
+    segs_inicio = [
+        s for s in segmentos
+        if s["end"] > (start + 0.05) and s["start"] <= (start + janela_gancho_seg)
+    ]
+    if not segs_inicio:
+        idx_prox = min(range(len(segmentos)), key=lambda i: abs(segmentos[i]["start"] - start))
+        segs_inicio = [segmentos[idx_prox]]
+
+    primeiro = segs_inicio[0]
+    primeira_fala = " ".join(s["text"] for s in segs_inicio).strip()
+    segs_8s = [
+        s for s in segmentos
+        if s["end"] > (start + 0.05) and s["start"] <= (start + 8.0)
+    ] or segs_inicio
+    fala_8s = " ".join(s["text"] for s in segs_8s).strip()
+
+    alertas: list[tuple[str, str]] = []
+    penalidade = 0
+
+    # 1. Meio de palavra ou continuação sintática no segmento inicial
+    desalinhado = (start - primeiro["start"]) > 0.35 and start > 0.5
+    if desalinhado or _eh_continuacao_segmento(primeiro["index"], segmentos):
+        alertas.append((
+            "meio-frase",
+            f"corte abre no meio de frase/palavra em {start:.2f}s: '{primeiro['text'][:70]}'",
+        ))
+        penalidade += 35
+
+    # 2. Saudação inicial
+    if _PADRAO_SAUDACAO_SRT.search(primeiro["text"].strip()):
+        alertas.append((
+            "saudacao-inicial",
+            f"abertura com saudação ('{primeiro['text'][:55]}') em vez do gancho",
+        ))
+        penalidade += 30
+
+    # 3. Conector burocrático de telejornal/plenário
+    if _PADRAO_CONECTOR_BUROCRATICO_SRT.search(primeiro["text"].strip()):
+        alertas.append((
+            "conector-burocratico",
+            f"abertura em conector/preâmbulo ('{primeiro['text'][:65]}')",
+        ))
+        penalidade += 30
+
+    # 4. Tema do título demora > 8s para aparecer (quando há múltiplos segmentos)
+    if len(segmentos) > 1 and title:
+        tokens_titulo = [
+            tk for tk in _tokens_relevantes(title)
+            if tk not in _TOKENS_INSTITUCIONAIS_GENERICOS
+        ]
+        nums_titulo = set(re.findall(r"\d+(?:[.,]\d+)?", title))
+        tokens_8s = set(_tokens_relevantes(fala_8s))
+        nums_8s = set(re.findall(r"\d+(?:[.,]\d+)?", fala_8s))
+
+        # Checa match exato ou prefixo >= 4 chars (para variações flexivas como regula/regulacao)
+        cobertos = 0
+        for tk in tokens_titulo:
+            if tk in tokens_8s or any(
+                (len(tk) >= 4 and len(t8) >= 4 and (tk[:4] == t8[:4]))
+                for t8 in tokens_8s
+            ):
+                cobertos += 1
+        if nums_titulo & nums_8s:
+            cobertos += 1
+
+        if (tokens_titulo or nums_titulo) and cobertos == 0:
+            alertas.append((
+                "assunto-tardio",
+                "o assunto do título não aparece nos primeiros 8s do áudio",
+            ))
+            penalidade += 25
+
+    score = max(0, min(100, 100 - penalidade))
+    return {
+        "score": score,
+        "ok": score >= 80,
+        "primeira_fala": primeira_fala,
+        "alertas": alertas,
+    }

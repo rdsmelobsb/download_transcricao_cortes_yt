@@ -449,6 +449,122 @@ def remover_video_youtube(
     return resultado
 
 
+def _aplicar_substituicoes(texto: str, substituicoes: list[tuple[str, str]]) -> str:
+    resultado = texto
+    for antigo, novo in substituicoes:
+        if antigo:
+            resultado = resultado.replace(antigo, novo)
+    return resultado
+
+
+def corrigir_metadados_video_youtube(
+    youtube_video_id: str,
+    substituicoes: list[tuple[str, str]],
+    simular: bool = False,
+    youtube_service: Any = None,
+) -> dict[str, Any]:
+    """
+    Atualiza título e descrição de um vídeo já publicado no YouTube via videos.update
+    (preservando categoryId, tags e idiomas) e sincroniza o manifesto local.
+    """
+    if not substituicoes:
+        raise ValueError("Informe ao menos uma substituição no formato 'DE=PARA'.")
+
+    tarefas = manifesto.carregar()
+    alvos = [t for t in tarefas if t.get("youtube_video_id") == youtube_video_id]
+
+    youtube = youtube_service
+    if youtube is None and not simular:
+        youtube = obter_servico_youtube()
+
+    snippet_atual: dict[str, Any] = {}
+    if youtube is not None:
+        resp_list = youtube.videos().list(part="snippet", id=youtube_video_id).execute()
+        items = resp_list.get("items") or []
+        if not items:
+            raise ValueError(f"Vídeo '{youtube_video_id}' não encontrado na API do YouTube.")
+        snippet_atual = dict(items[0].get("snippet") or {})
+    elif alvos:
+        t0 = alvos[0]
+        snippet_atual = {
+            "title": formatar_titulo_video(t0),
+            "description": formatar_descricao_completa(t0, tarefas_manifesto=tarefas),
+            "categoryId": "25",
+            "tags": montar_tags_youtube(t0),
+        }
+    else:
+        raise ValueError(f"Vídeo '{youtube_video_id}' não encontrado no manifesto nem na API.")
+
+    titulo_antigo = str(snippet_atual.get("title") or "")
+    desc_antiga = str(snippet_atual.get("description") or "")
+    titulo_novo = _aplicar_substituicoes(titulo_antigo, substituicoes)[:100]
+    desc_nova = _aplicar_substituicoes(desc_antiga, substituicoes)
+
+    alterou_api = (titulo_novo != titulo_antigo) or (desc_nova != desc_antiga)
+    resultado: dict[str, Any] = {
+        "video_id": youtube_video_id,
+        "titulo_antigo": titulo_antigo,
+        "titulo_novo": titulo_novo,
+        "alterou_api": alterou_api,
+        "api_atualizado": False,
+        "tarefas_atualizadas": [],
+        "simulado": simular,
+    }
+
+    print(f"🛠️  Correção de metadados [{youtube_video_id}]:")
+    print(f"   • Título antes : {titulo_antigo}")
+    print(f"   • Título depois: {titulo_novo}")
+    if desc_nova != desc_antiga:
+        print("   • Descrição    : alterada pelas substituições informadas")
+    else:
+        print("   • Descrição    : sem alterações")
+
+    if simular:
+        print("🧪 [SIMULAÇÃO] Nenhuma alteração enviada à API do YouTube ou ao manifesto.")
+        return resultado
+
+    if alterou_api:
+        if youtube is None:
+            youtube = obter_servico_youtube()
+        snippet_update = dict(snippet_atual)
+        snippet_update["title"] = titulo_novo
+        snippet_update["description"] = desc_nova
+        youtube.videos().update(
+            part="snippet",
+            body={"id": youtube_video_id, "snippet": snippet_update},
+        ).execute()
+        resultado["api_atualizado"] = True
+        print("✅ Metadados atualizados no YouTube via videos.update!")
+    else:
+        print("ℹ️  Nenhuma diferença encontrada no título/descrição do YouTube.")
+
+    updates: dict[str, dict[str, Any]] = {}
+    for t in alvos:
+        tid = t.get("id")
+        if not tid:
+            continue
+        campos: dict[str, Any] = {}
+        for chave_campo in ("title", "texto_publicacao", "resumo_topo_seo", "titulo_capa"):
+            val = t.get(chave_campo)
+            if isinstance(val, str) and val:
+                novo_val = _aplicar_substituicoes(val, substituicoes)
+                if novo_val != val:
+                    campos[chave_campo] = novo_val
+        if isinstance(t.get("tags_seo"), list):
+            novas_tags = [_aplicar_substituicoes(str(tg), substituicoes) for tg in t["tags_seo"]]
+            if novas_tags != t["tags_seo"]:
+                campos["tags_seo"] = novas_tags
+        if campos:
+            updates[str(tid)] = campos
+
+    if updates:
+        manifesto.atualizar_campos(updates)
+        resultado["tarefas_atualizadas"] = list(updates.keys())
+        print(f"📦 Manifesto sincronizado para: {', '.join(resultado['tarefas_atualizadas'])}")
+
+    return resultado
+
+
 # =====================================================================
 # 5. FLUXO PRINCIPAL
 # =====================================================================
@@ -553,6 +669,19 @@ def main() -> None:
         default="fora_do_nicho_editorial",
         help="Motivo registrado ao remover um vídeo com --remover-video.",
     )
+    parser.add_argument(
+        "--corrigir-metadados",
+        type=str,
+        default=None,
+        help="Atualiza título/descrição de um vídeo já enviado no YouTube via videos.update.",
+    )
+    parser.add_argument(
+        "--substituir",
+        action="append",
+        dest="substituicoes",
+        default=[],
+        help="Par 'DE=PARA' para aplicar em --corrigir-metadados (pode repetir).",
+    )
 
     args = parser.parse_args()
 
@@ -571,6 +700,21 @@ def main() -> None:
         remover_video_youtube(
             youtube_video_id=args.remover_video.strip(),
             motivo=args.motivo_remocao,
+            simular=args.simular,
+        )
+        sys.exit(0)
+
+    if args.corrigir_metadados:
+        pares: list[tuple[str, str]] = []
+        for item in args.substituicoes:
+            if "=" not in item:
+                print(f"❌ Formato inválido em --substituir '{item}'. Use 'DE=PARA'.")
+                sys.exit(1)
+            de, para = item.split("=", 1)
+            pares.append((de, para))
+        corrigir_metadados_video_youtube(
+            youtube_video_id=args.corrigir_metadados.strip(),
+            substituicoes=pares,
             simular=args.simular,
         )
         sys.exit(0)
