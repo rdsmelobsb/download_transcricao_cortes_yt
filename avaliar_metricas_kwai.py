@@ -34,6 +34,7 @@ CORTES_PRONTOS_DIR = BASE_DIR / "cortes_prontos"
 RELATORIO_KWAI_MD = CORTES_PRONTOS_DIR / "relatorio_desempenho_kwai.md"
 PADROES_KWAI_JSON = PROMPTS_DIR / "padroes_vencedores_kwai.json"
 
+LOGS_DIR = BASE_DIR / "logs"
 KWAI_PACKAGE = "com.kwai.video"
 KWAI_PERFIL_IDENTIFICADORES_PADRAO: tuple[str, ...] = ("rdsdogsLover", "Mathilda News")
 _PLAYER_METRIC_RESOURCE_IDS: set[str] = {
@@ -175,7 +176,7 @@ def acordar_tela_adb(device) -> None:
 
 
 def _dispensar_overlays_kwai(device) -> None:
-    """Sai de telas React Native/popups e fecha modais de splash ou promoção."""
+    """Sai de telas React Native/popups e fecha modais de splash, promoção ou pós-upload."""
     for _ in range(5):
         try:
             atual = device.app_current()
@@ -187,15 +188,32 @@ def _dispensar_overlays_kwai(device) -> None:
         else:
             break
 
-    for skip_txt in ("Pular", "Skip", "Fechar", "Agora não", "Depois"):
-        try:
-            el = device(textContains=skip_txt)
-            if el.exists:
-                el.click()
-                time.sleep(1.2)
-                break
-        except Exception:
+    for _ in range(3):
+        fechou = False
+        for skip_txt in ("Pular", "Skip", "Fechar", "Agora não", "Depois", "Entendi", "OK", "Dispensar", "Cancelar"):
+            try:
+                el = device(textContains=skip_txt)
+                if el.exists:
+                    el.click()
+                    time.sleep(1.0)
+                    fechou = True
+                    break
+            except Exception:
+                continue
+        if fechou:
             continue
+        for desc_txt in ("Fechar", "Close", "Dispensar"):
+            try:
+                el = device(descriptionContains=desc_txt)
+                if el.exists:
+                    el.click()
+                    time.sleep(1.0)
+                    fechou = True
+                    break
+            except Exception:
+                continue
+        if not fechou:
+            break
 
 
 def _clicar_aba_perfil(device, timeout: float = 10.0) -> bool:
@@ -401,6 +419,30 @@ def validar_sanidade_metricas_kwai(
     return True, None
 
 
+def _salvar_diagnostico_kwai(device, motivo: str) -> None:
+    """Salva dump XML da hierarquia de UI e screenshot em logs/ para diagnóstico de falhas."""
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    try:
+        LOGS_DIR.mkdir(parents=True, exist_ok=True)
+        xml_path = LOGS_DIR / f"kwai_diag_{ts}.xml"
+        png_path = LOGS_DIR / f"kwai_diag_{ts}.png"
+        try:
+            xml = device.dump_hierarchy()
+            if xml:
+                xml_path.write_text(xml, encoding="utf-8")
+                print(f"🩺 Dump XML de diagnóstico ({motivo}) salvo em: {xml_path}")
+        except Exception:
+            pass
+        try:
+            if hasattr(device, "screenshot"):
+                device.screenshot(str(png_path))
+                print(f"📸 Screenshot de diagnóstico salvo em: {png_path}")
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+
 def _aguardar_grade_perfil(
     device,
     timeout: float = 8.0,
@@ -459,7 +501,7 @@ def abrir_perfil_kwai(
 
         device.app_start(KWAI_PACKAGE)
         _aguardar_app_primeiro_plano(device, timeout=12.0)
-        time.sleep(2.5)
+        time.sleep(4.0)
 
         _dispensar_overlays_kwai(device)
 
@@ -538,37 +580,55 @@ def _buscar_coord_primeiro_video_no_xml(xml: str, altura_tela: int) -> Optional[
 def localizar_primeiro_video_nao_fixado(
     device,
     identificadores: Optional[tuple[str, ...] | list[str]] = None,
+    max_ciclos: int = 3,
 ) -> Optional[tuple[int, int]]:
     """
     Analisa a grade do perfil do Kwai e encontra o centro (x, y) do primeiro
     vídeo NÃO fixado no topo (ou seja, o corte mais recente postado).
     """
     alvos = tuple(identificadores) if identificadores is not None else obter_identificadores_perfil()
-    if not abrir_perfil_kwai(device, identificadores=alvos):
-        return None
 
-    w, h = device.window_size()
+    for ciclo in range(1, max_ciclos + 1):
+        if not abrir_perfil_kwai(device, identificadores=alvos):
+            _salvar_diagnostico_kwai(device, f"falha_abrir_perfil_ciclo_{ciclo}")
+            continue
 
-    # Inspeciona o XML atual ANTES de rolar; na primeira leitura exige confirmação explícita do @/nome alvo
-    for tentativa in range(5):
-        xml = device.dump_hierarchy()
-        if tentativa == 0:
-            if not xml_confirma_perfil_alvo(xml, identificadores=alvos):
-                print(
-                    f"❌ Hierarquia de UI não confirmou o perfil alvo ({', '.join(alvos)}) antes do clique na grade."
-                )
-                return None
-        elif _xml_esta_no_player(xml):
-            print("❌ UI inesperadamente no player/feed durante rolagem da grade; abortando seleção.")
-            return None
+        w, h = device.window_size()
+        _dispensar_overlays_kwai(device)
 
-        coord = _buscar_coord_primeiro_video_no_xml(xml, h)
-        if coord:
-            return coord
+        # Aguarda brevemente a grade de thumbs carregar antes de rolar
+        for _ in range(4):
+            xml_wait = device.dump_hierarchy()
+            if _buscar_coord_primeiro_video_no_xml(xml_wait, h):
+                break
+            time.sleep(1.0)
 
-        if tentativa < 4:
-            _swipe_adb(device, int(w * 0.5), int(h * 0.62), int(w * 0.5), int(h * 0.25), duration_ms=350)
-            time.sleep(1.2)
+        # Inspeciona o XML atual ANTES de rolar; na primeira leitura exige confirmação explícita do @/nome alvo
+        for tentativa in range(5):
+            xml = device.dump_hierarchy()
+            if tentativa == 0:
+                if not xml_confirma_perfil_alvo(xml, identificadores=alvos):
+                    print(
+                        f"❌ Hierarquia de UI não confirmou o perfil alvo ({', '.join(alvos)}) antes do clique na grade."
+                    )
+                    _salvar_diagnostico_kwai(device, f"perfil_nao_confirmado_ciclo_{ciclo}")
+                    break
+            elif _xml_esta_no_player(xml):
+                print("❌ UI inesperadamente no player/feed durante rolagem da grade; abortando ciclo.")
+                _salvar_diagnostico_kwai(device, f"player_inesperado_ciclo_{ciclo}")
+                break
+
+            coord = _buscar_coord_primeiro_video_no_xml(xml, h)
+            if coord:
+                return coord
+
+            if tentativa < 4:
+                _swipe_adb(device, int(w * 0.5), int(h * 0.62), int(w * 0.5), int(h * 0.25), duration_ms=350)
+                time.sleep(1.2)
+
+        _salvar_diagnostico_kwai(device, f"grade_nao_localizada_ciclo_{ciclo}")
+        if ciclo < max_ciclos:
+            print(f"🔄 Grade de vídeos não localizada (ciclo {ciclo}/{max_ciclos}). Reiniciando fluxo...")
 
     return None
 

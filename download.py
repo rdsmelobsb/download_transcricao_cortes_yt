@@ -58,6 +58,29 @@ PALAVRAS_BLOQUEADAS_PLACAR_TV_BRASIL: tuple[str, ...] = (
     "x 3",
 )
 
+PALAVRAS_BLOQUEADAS_INSTITUCIONAIS_CONGRESSO: tuple[str, ...] = (
+    "eu e a lei",
+    "entrevista dos vencedores",
+    "vencedores",
+    "premio",
+    "premiacao",
+    "plenarinho",
+    "parlamento jovem",
+    "camara mirim",
+    "senado jovem",
+    "videoaula",
+    "concurso estudantil",
+    "concurso escolar",
+    "concurso literario",
+    "concurso de redacao",
+    "1o concurso",
+    "2o concurso",
+    "3o concurso",
+    "4o concurso",
+    "edicao do concurso",
+    "festival",
+)
+
 FORMATO_VIDEO_PADRAO: str = "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best"
 
 def _opcoes_base_ydl(output_template: str) -> dict:
@@ -111,6 +134,15 @@ def combinar_palavras_bloqueadas(canal: dict) -> list[str]:
     )
     if usar_padrao and eh_tv_brasil:
         base.extend(PALAVRAS_BLOQUEADAS_PLACAR_TV_BRASIL)
+    nome_norm = _normalizar_texto(str(canal.get("nome") or ""))
+    url_lower = str(canal.get("url") or "").lower()
+    eh_congresso = (
+        nome_norm in {"camara dos deputados", "senado federal"}
+        or "@camaradosdeputadosoficial" in url_lower
+        or "@tvsenado" in url_lower
+    )
+    if usar_padrao and eh_congresso:
+        base.extend(PALAVRAS_BLOQUEADAS_INSTITUCIONAIS_CONGRESSO)
     especificas = canal.get("palavras_bloqueadas") or []
     combinadas: list[str] = []
     vistos: set[str] = set()

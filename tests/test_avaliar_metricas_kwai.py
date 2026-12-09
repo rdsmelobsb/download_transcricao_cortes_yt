@@ -628,6 +628,34 @@ class TestAvaliarMetricasKwai(unittest.TestCase):
         )
         self.assertFalse(ok_skew)
 
+    def test_localizar_primeiro_video_nao_fixado_faz_retry_quando_grade_vazia_no_ciclo_1(self):
+        dev = _FakeDevice(width=720, height=1280)
+        xml_sem_thumbs = """
+        <hierarchy>
+          <node resource-id="com.kwai.video.basis:id/user_name" text="Mathilda News" bounds="[40,120][420,180]" />
+        </hierarchy>
+        """
+        xml_com_thumb = """
+        <hierarchy>
+          <node resource-id="com.kwai.video.basis:id/user_name" text="Mathilda News" bounds="[40,120][420,180]" />
+          <node resource-id="com.kwai.video.basis_extension:id/thumb" bounds="[245,360][465,680]" />
+        </hierarchy>
+        """
+        # Ciclo 1: 4 leituras de espera + 5 de rolagem sem thumb; Ciclo 2: encontra thumb
+        dev.xml_queue = [xml_sem_thumbs] * 9 + [xml_com_thumb]
+
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            patch.dict(os.environ, {"KWAI_PERFIL_IDENTIFICADORES": ""}),
+            patch.object(avaliar_metricas_kwai, "LOGS_DIR", Path(tmpdir)),
+            patch.object(avaliar_metricas_kwai, "abrir_perfil_kwai", return_value=True) as mock_abrir,
+            patch.object(avaliar_metricas_kwai.time, "sleep"),
+        ):
+            coord = avaliar_metricas_kwai.localizar_primeiro_video_nao_fixado(dev, max_ciclos=2)
+
+        self.assertEqual(coord, (355, 520))
+        self.assertEqual(mock_abrir.call_count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

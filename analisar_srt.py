@@ -34,6 +34,7 @@ ENV_FILE = BASE_DIR / ".env"
 HORARIOS_ESTRATEGICOS = ["11:30", "17:30", "20:30"]
 MODELO_PADRAO = "gemini-2.5-flash"
 NOTA_AFINIDADE_MINIMA = 85
+PACKAGING_SCORE_MINIMO_REESCRITA = 80
 CATEGORIAS_EDITORIAIS_VALIDAS = {
     "UTILIDADE_PUBLICA",
     "ECONOMIA_BOLSO",
@@ -192,6 +193,90 @@ def carregar_prompt(video_filename: str, max_cortes: int, srt_anotado: str) -> s
     return texto.strip()
 
 
+def _refinar_packaging_cortes_baixos(
+    cortes_normalizados: list[dict[str, Any]],
+    modelo: Any,
+    limiar: int = PACKAGING_SCORE_MINIMO_REESCRITA,
+) -> None:
+    """
+    Reescreve via Gemini (em lote único) apenas cortes aprovados com packaging_score < limiar,
+    corrigindo tamanho do título (<= 65 chars) e redundância entre título e capa.
+    """
+    candidatos = []
+    for idx, c in enumerate(cortes_normalizados):
+        if c.get("status") != manifesto.STATUS_PENDENTE:
+            continue
+        aval = validador_packaging.avaliar_par(c.get("title", ""), c.get("titulo_capa", ""))
+        if aval["score"] < limiar:
+            candidatos.append((idx, c, aval))
+
+    if not candidatos:
+        return
+
+    itens_prompt = [
+        {
+            "indice": idx,
+            "title_atual": c["title"],
+            "titulo_capa_atual": c["titulo_capa"],
+            "score_atual": aval["score"],
+            "alertas": [f"[{cod}] {msg}" for cod, msg in aval["alertas"]],
+            "resumo_contexto": c.get("resumo_topo_seo", "")[:160],
+        }
+        for idx, c, aval in candidatos
+    ]
+    prompt_refino = (
+        "Você é o editor-chefe do canal Política Direta. Reescreva APENAS 'title' e 'titulo_capa' "
+        "dos cortes abaixo para elevar o score de packaging (CTR) acima de 80/100.\n"
+        "Regras obrigatórias:\n"
+        "1. 'title' deve ter no máximo 65 caracteres (PT-BR, dado concreto ou sujeito claro, máx. 2 palavras em CAIXA ALTA).\n"
+        "2. 'titulo_capa' deve manter um selo em CAIXA ALTA no início (ex: 'POLÊMICA:', 'UTILIDADE PÚBLICA:', 'ALERTA:') "
+        "seguido de frase curta (<= 6 palavras) que NÃO repita palavras relevantes do 'title'.\n"
+        "Retorne APENAS um array JSON com objetos {\"indice\": int, \"title\": str, \"titulo_capa\": str}.\n\n"
+        f"ITENS:\n{json.dumps(itens_prompt, ensure_ascii=False, indent=2)}"
+    )
+
+    try:
+        resp = modelo.generate_content(prompt_refino)
+        txt = (resp.text or "").strip()
+        if txt.startswith("```"):
+            txt = re.sub(r"^```(?:json)?\s*", "", txt)
+            txt = re.sub(r"\s*```$", "", txt)
+        reescritos = json.loads(txt)
+        if isinstance(reescritos, dict) and "cortes" in reescritos:
+            reescritos = reescritos["cortes"]
+        if not isinstance(reescritos, list):
+            return
+
+        mapa_orig = {idx: (c, aval) for idx, c, aval in candidatos}
+        for item in reescritos:
+            if not isinstance(item, dict) or item.get("indice") not in mapa_orig:
+                continue
+            idx = item["indice"]
+            c, aval_ant = mapa_orig[idx]
+            novo_title = str(item.get("title") or "").strip()
+            nova_capa = str(item.get("titulo_capa") or "").strip()
+            if not novo_title or not nova_capa:
+                continue
+            aval_nova = validador_packaging.avaliar_par(novo_title, nova_capa)
+            if aval_nova["score"] > aval_ant["score"]:
+                c["title"] = novo_title
+                c["titulo_capa"] = nova_capa
+                seo_res = otimizador_youtube_ptbr.validar_seo_youtube(
+                    title=novo_title,
+                    descricao_topo=c.get("resumo_topo_seo", ""),
+                    queries_busca=c.get("queries_busca", []),
+                    tags_seo=c.get("tags_seo", []),
+                    eh_longo=False,
+                )
+                c["seo_score"] = seo_res["score"]
+                print(
+                    f"   ✨ Packaging refinado [{c['nome'][:28]}]: "
+                    f"{aval_ant['score']}/100 -> {aval_nova['score']}/100"
+                )
+    except Exception as e:
+        print(f"   ⚠️ Aviso: falha na retentativa de packaging ({e}). Mantendo versão original.")
+
+
 def analisar_srt_com_gemini(
     srt_path: Path,
     max_cortes: int = 3,
@@ -309,6 +394,7 @@ def analisar_srt_com_gemini(
         })
 
     if cortes_normalizados:
+        _refinar_packaging_cortes_baixos(cortes_normalizados, modelo)
         validador_packaging.imprimir_relatorio_lote(cortes_normalizados)
         seo_scores = ", ".join(f"{c['seo_score']}/100" for c in cortes_normalizados)
         print(f"🔎 Validação SEO PT-BR (yt-seo): [{seo_scores}]")

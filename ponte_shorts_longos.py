@@ -16,6 +16,7 @@ import json
 import math
 import os
 import re
+import sys
 import unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -213,6 +214,31 @@ def encontrar_longo_relacionado(
     return melhor
 
 
+def sanitizar_descricao_youtube(texto: str, max_bytes: int = 4900) -> str:
+    """
+    Sanitiza snippet.description para a YouTube Data API v3:
+    - Substitui setas ASCII (->, -->, =>, <-) por equivalentes Unicode seguros.
+    - Remove '<' e '>' residuais (proibidos pela API, causam 400 invalidDescription).
+    - Remove caracteres de controle (preservando '\\n' e '\\t').
+    - Trunca com margem de segurança abaixo de 5.000 chars e 5.000 bytes UTF-8.
+    """
+    s = (texto or "").replace("\r\n", "\n").replace("\r", "\n")
+    s = s.replace("-->", "→").replace("->", "→").replace("=>", "→").replace("<-", "←")
+    s = s.replace("<", "").replace(">", "")
+    s = "".join(
+        ch for ch in s
+        if ch in ("\n", "\t") or (ord(ch) >= 32 and ord(ch) != 127)
+    ).strip()
+
+    limite_chars = min(MAX_CHAR_DESCRICAO - 10, max_bytes)
+    if len(s) > limite_chars:
+        s = s[: limite_chars - 3].rstrip() + "..."
+
+    while len(s.encode("utf-8")) > max_bytes:
+        s = s[:-4].rstrip() + "..."
+    return s
+
+
 def montar_descricao_com_ponte(
     descricao_atual: str,
     url_longo: str,
@@ -220,10 +246,10 @@ def montar_descricao_com_ponte(
 ) -> str:
     """
     Insere ou atualiza de forma idempotente a primeira linha da descricao do Short
-    apontando para o video longo, respeitando o limite de 5000 caracteres.
+    apontando para o video longo, respeitando sanitizacao e limite da API.
     """
     titulo_limpo = re.sub(r"\s+", " ", (titulo_longo or "Análise completa").strip())[:70]
-    linha_ponte = f"{MARCADOR_LINK} {titulo_limpo} -> {url_longo}"
+    linha_ponte = f"{MARCADOR_LINK} {titulo_limpo} → {url_longo}"
 
     linhas_existentes = [
         ln for ln in (descricao_atual or "").splitlines()
@@ -231,9 +257,7 @@ def montar_descricao_com_ponte(
     ]
     corpo = "\n".join(linhas_existentes).lstrip("\n")
     nova = f"{linha_ponte}\n\n{corpo}".strip() if corpo else linha_ponte
-    if len(nova) > MAX_CHAR_DESCRICAO:
-        nova = nova[:MAX_CHAR_DESCRICAO - 3].rstrip() + "..."
-    return nova
+    return sanitizar_descricao_youtube(nova)
 
 
 def calcular_demanda_longos(
@@ -402,7 +426,7 @@ def aplicar_pontes(
     Aplica a ponte Short -> Longo na descricao e playlist para Shorts quentes
     que possuem longo relacionado publico e ainda nao tem ponte aplicada.
     """
-    resumo = {"aplicadas": 0, "puladas_sem_longo": 0, "erros_cota": 0}
+    resumo = {"aplicadas": 0, "puladas_sem_longo": 0, "erros_cota": 0, "erros_http": 0}
     shorts_quentes = selecionar_shorts_quentes(tarefas, agora=agora)
     updates: dict[str, dict[str, Any]] = {}
     playlists_inseridas: set[str] = set()
@@ -434,7 +458,9 @@ def aplicar_pontes(
             items = resp.get("items") or []
             if not items:
                 continue
-            snippet = items[0]["snippet"]
+            snippet = dict(items[0]["snippet"])
+            snippet["title"] = snippet.get("title") or short.get("title") or "Short"
+            snippet["categoryId"] = snippet.get("categoryId") or "25"
             snippet["description"] = montar_descricao_com_ponte(
                 snippet.get("description", ""),
                 url_longo=url_longo,
@@ -482,6 +508,7 @@ def aplicar_pontes(
                 print("⚠️ Cota da YouTube API excedida durante ponte. Interrompendo com segurança.")
                 resumo["erros_cota"] += 1
                 break
+            resumo["erros_http"] += 1
             print(f"⚠️ Erro HTTP na ponte {sid}: {e}")
 
     if updates and not simular:
@@ -548,6 +575,9 @@ def main() -> None:
         youtube = None if args.simular else publicar_youtube.obter_servico_youtube()
         res = aplicar_pontes(youtube, manifesto.carregar(), max_ops=args.max_ops, simular=args.simular)
         print(f"🏁 Ponte concluída: {res}")
+        if res.get("erros_http", 0) > 0:
+            print(f"❌ {res['erros_http']} erro(s) HTTP durante atualização da ponte Shorts -> Longos.")
+            sys.exit(1)
 
 
 if __name__ == "__main__":

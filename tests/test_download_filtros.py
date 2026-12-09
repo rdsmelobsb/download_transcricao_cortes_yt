@@ -274,6 +274,22 @@ class TestDownloadFiltros(unittest.TestCase):
             "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best",
         )
 
+    def test_bloqueia_concurso_eu_e_a_lei_na_camara_sem_bloquear_concurso_publico(self):
+        canais = json.loads(CANAIS_PATH.read_text(encoding="utf-8"))
+        camara = next(c for c in canais if c.get("nome") == "CAMARA DOS DEPUTADOS")
+        filtro = download.criar_filtro_video(
+            duracao_min=camara.get("duracao_min_segundos"),
+            duracao_max=camara.get("duracao_max_segundos"),
+            palavras_bloqueadas=download.combinar_palavras_bloqueadas(camara),
+            palavras_obrigatorias=camara.get("palavras_obrigatorias"),
+        )
+        self.assertIsNotNone(
+            filtro({"title": "1º Concurso Eu e a Lei - Professores - entrevista dos vencedores", "duration": 1200}, incomplete=False)
+        )
+        self.assertIsNone(
+            filtro({"title": "Câmara aprova novas regras para concurso público federal", "duration": 600}, incomplete=False)
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

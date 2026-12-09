@@ -102,3 +102,20 @@ def test_aplicar_pontes_simular_nao_chama_api():
     res = psl.aplicar_pontes(yt, [s, l], max_ops=3, simular=True, agora=agora)
     assert res["aplicadas"] == 1
     yt.videos.assert_not_called()
+
+
+def test_sanitizar_descricao_youtube_remove_proibidos_e_respeita_limite():
+    bruto = "Linha 1 -> destino --> <script>tag</script>\x00\x07\nLinha 2 <- volta => fim"
+    limpo = psl.sanitizar_descricao_youtube(bruto)
+    assert "<" not in limpo
+    assert ">" not in limpo
+    assert "->" not in limpo
+    assert "\x00" not in limpo
+    assert "→" in limpo
+    assert "←" in limpo
+
+    # Texto com acentos (> 5000 bytes UTF-8) deve respeitar o limite em bytes e chars
+    longo_utf8 = "é" * 5200
+    truncado = psl.sanitizar_descricao_youtube(longo_utf8)
+    assert len(truncado) <= psl.MAX_CHAR_DESCRICAO
+    assert len(truncado.encode("utf-8")) <= 4900
