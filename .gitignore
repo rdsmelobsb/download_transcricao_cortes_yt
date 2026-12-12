@@ -22,3 +22,9 @@ scratch/
 logs/
 *.mp4
 *.srt
+# AI Agents & internal plans
+.agent/
+.agents/
+AGENTS.md
+GEMINI.md
+docs/superpowers/
