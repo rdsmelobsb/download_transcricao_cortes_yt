@@ -129,6 +129,28 @@ def montar_tags_youtube(tarefa: dict[str, Any]) -> list[str]:
     )
 
 
+def _sanitizar_descricao_youtube(texto: str, max_bytes: int = 4900) -> str:
+    """Sanitiza a descrição para a YouTube Data API v3 delegando a ponte_shorts_longos com fallback defensivo."""
+    try:
+        from ponte_shorts_longos import sanitizar_descricao_youtube
+
+        return sanitizar_descricao_youtube(texto, max_bytes=max_bytes)
+    except Exception:
+        s = (texto or "").replace("\r\n", "\n").replace("\r", "\n")
+        s = s.replace("-->", "→").replace("->", "→").replace("=>", "→").replace("<-", "←")
+        s = s.replace("<", "").replace(">", "")
+        s = "".join(
+            ch for ch in s
+            if ch in ("\n", "\t") or (ord(ch) >= 32 and ord(ch) != 127)
+        ).strip()
+        limite_chars = min(4990, max_bytes)
+        if len(s) > limite_chars:
+            s = s[: limite_chars - 3].rstrip() + "..."
+        while len(s.encode("utf-8")) > max_bytes:
+            s = s[:-4].rstrip() + "..."
+        return s
+
+
 def formatar_descricao_completa(tarefa: dict[str, Any], tarefas_manifesto: Optional[list[dict[str, Any]]] = None) -> str:
     """Monta a descrição otimizada (yt-seo + capítulos + CTA Telegram só em longos + ponte em Shorts)."""
     eh_longo = tarefa.get("tipo") == "longo"
@@ -146,7 +168,7 @@ def formatar_descricao_completa(tarefa: dict[str, Any], tarefas_manifesto: Optio
             if match and match["longo"].get("youtube_video_id"):
                 lid = match["longo"]["youtube_video_id"]
                 ltitulo = (match["longo"].get("title") or "Análise completa").strip()[:70]
-                partes.append(f"{ponte_shorts_longos.MARCADOR_LINK} {ltitulo} -> https://youtu.be/{lid}")
+                partes.append(f"{ponte_shorts_longos.MARCADOR_LINK} {ltitulo} → https://youtu.be/{lid}")
         except Exception:
             pass
 
@@ -170,7 +192,7 @@ def formatar_descricao_completa(tarefa: dict[str, Any], tarefas_manifesto: Optio
         tag_padrao = "#PolíticaDireta #Notícias" if eh_longo else "#PolíticaDireta #Shorts"
         partes.append(tag_padrao)
 
-    return "\n\n".join(partes)
+    return _sanitizar_descricao_youtube("\n\n".join(partes))
 
 
 def localizar_arquivo_video(tarefa: dict[str, Any]) -> Optional[Path]:
@@ -498,7 +520,7 @@ def corrigir_metadados_video_youtube(
     titulo_antigo = str(snippet_atual.get("title") or "")
     desc_antiga = str(snippet_atual.get("description") or "")
     titulo_novo = _aplicar_substituicoes(titulo_antigo, substituicoes)[:100]
-    desc_nova = _aplicar_substituicoes(desc_antiga, substituicoes)
+    desc_nova = _sanitizar_descricao_youtube(_aplicar_substituicoes(desc_antiga, substituicoes))
 
     alterou_api = (titulo_novo != titulo_antigo) or (desc_nova != desc_antiga)
     resultado: dict[str, Any] = {
