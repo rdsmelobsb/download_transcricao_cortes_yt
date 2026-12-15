@@ -1,8 +1,7 @@
+import importlib
 import sys
 import time
 from pathlib import Path
-
-import whisper
 
 # Extensões reconhecidas como vídeo
 VIDEO_EXTS = {".mp4", ".mkv", ".avi", ".mov", ".webm",
@@ -29,6 +28,34 @@ INITIAL_PROMPT_PTBR = (
     "Imposto Seletivo, Câmara dos Deputados, Senado Federal, STF, ENEM, "
     "Big Techs, escala 6x1, escala 5x2, CLT, INSS, PEC, IBGE, BNDES."
 )
+
+
+def carregar_modulo_whisper(tentativas: int = 3, intervalo_seg: float = 5.0):
+    """Carrega o módulo whisper sob demanda com retry para bloqueio transitório WinError 4551."""
+    total_tentativas = max(1, tentativas)
+    for tentativa in range(1, total_tentativas + 1):
+        try:
+            return importlib.import_module("whisper")
+        except OSError as exc:
+            eh_winerror_4551 = getattr(exc, "winerror", None) == 4551 or "4551" in str(exc)
+            if not eh_winerror_4551:
+                raise
+
+            if tentativa < total_tentativas:
+                print(
+                    f"⚠️ Windows Controle de Aplicativo (WinError 4551) bloqueou torch.dll "
+                    f"(tentativa {tentativa}/{total_tentativas}). "
+                    f"Aguardando {intervalo_seg:g}s para tentar novamente..."
+                )
+                time.sleep(intervalo_seg)
+                continue
+
+            print(
+                "❌ Falha persistente ao carregar torch.dll (WinError 4551).\n"
+                "💡 Verifique o Smart App Control / Controle de Aplicativo e adicione exclusão "
+                "no Windows Defender para a pasta: venv\\Lib\\site-packages\\torch\\lib"
+            )
+            raise
 
 
 def _gpu_cuda_disponivel() -> bool:
@@ -135,6 +162,28 @@ def transcrever_video(modelo, video: Path, modelo_nome: str, indice: int = 1, to
     print(f"✅ Pronto! Arquivo gerado: {srt_saida}\n")
 
 
+def transcrever_lote(
+    modelo,
+    videos: list[Path],
+    modelo_nome: str,
+) -> tuple[int, list[tuple[Path, str]]]:
+    """Transcreve uma lista de vídeos isolando falhas individuais sem abortar o lote."""
+    sucessos = 0
+    falhas: list[tuple[Path, str]] = []
+    total = len(videos)
+
+    for indice, video in enumerate(videos, start=1):
+        try:
+            transcrever_video(modelo, video, modelo_nome, indice=indice, total=total)
+            sucessos += 1
+        except Exception as exc:
+            falhas.append((video, str(exc)))
+            print(f"❌ Falha ao transcrever '{video.name}': {exc}")
+            print("⏭️  Pulando para o próximo vídeo...")
+
+    return sucessos, falhas
+
+
 def resolver_video_argumento(arg: str, pasta_script: Path) -> Path:
     """Localiza um vídeo informado via argumento (caminho direto, raiz ou pasta temp)."""
     candidatos = [
@@ -182,19 +231,25 @@ def main() -> None:
             print(f"   {idx}. [{v.parent.name}] {v.name}")
         print()
 
-    # ---- 2) Carregar modelo (uma única vez) -----------------------------------
+    # ---- 2) Carregar módulo e modelo (uma única vez) -------------------------
+    whisper_mod = carregar_modulo_whisper()
     print(f"⏳ Carregando modelo Whisper '{modelo_nome}'...")
     t0 = time.time()
-    modelo = whisper.load_model(modelo_nome)
+    modelo = whisper_mod.load_model(modelo_nome)
     print(f"✅ Modelo carregado em {time.time() - t0:.1f}s\n")
 
     # ---- 3) Transcrever vídeo(s) ----------------------------------------------
-    total = len(videos_para_processar)
-    for indice, video in enumerate(videos_para_processar, start=1):
-        transcrever_video(modelo, video, modelo_nome, indice=indice, total=total)
+    sucessos, falhas = transcrever_lote(modelo, videos_para_processar, modelo_nome)
 
     # ---- 4) Encerrar ----------------------------------------------------------
-    print("🏁 Processo encerrado.")
+    print(f"🏁 Processo encerrado. Transcritos: {sucessos} | Falhas: {len(falhas)}")
+    if falhas:
+        print("⚠️  Arquivos com falha na transcrição:")
+        for video_falho, erro in falhas:
+            print(f"   - {video_falho.name}: {erro}")
+        if sucessos == 0:
+            sys.exit(1)
+        sys.exit(0)
 
 
 if __name__ == "__main__":
