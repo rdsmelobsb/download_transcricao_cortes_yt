@@ -24,14 +24,15 @@ from pathlib import Path
 BASE_DIR = Path(__file__).resolve().parent
 LOGS_DIR = BASE_DIR / "logs"
 LOCK_FILE = BASE_DIR / "temp" / ".pipeline_youtube.lock"
+LOCK_TIMEOUT_SEGUNDOS = 4 * 3600
 
 
 def _adquirir_lock() -> bool:
     LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
     if LOCK_FILE.exists():
-        # Se o lock tem mais de 3 horas, considera órfão (crash anterior)
+        # Se o lock tem mais de 4 horas, considera órfão (crash anterior)
         idade_seg = datetime.now().timestamp() - LOCK_FILE.stat().st_mtime
-        if idade_seg < 3 * 3600:
+        if idade_seg < LOCK_TIMEOUT_SEGUNDOS:
             return False
     LOCK_FILE.write_text(f"{os.getpid()} | {datetime.now().isoformat()}", encoding="utf-8")
     return True

@@ -1,6 +1,8 @@
+import os
 import sys
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
@@ -38,6 +40,42 @@ class TestManutencaoTecnica(unittest.TestCase):
         self.assertEqual(opts["extractor_args"]["youtube"]["lang"], ["pt"])
         self.assertEqual(opts["extractor_args"]["youtubetab"]["skip"], ["authcheck"])
         self.assertIn("pt-BR", opts["http_headers"]["Accept-Language"])
+
+    def test_pipeline_youtube_lock_timeout_e_agendamento_4h(self):
+        self.assertEqual(pipeline_youtube.LOCK_TIMEOUT_SEGUNDOS, 4 * 3600)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_path = Path(tmp) / ".pipeline_youtube.lock"
+            lock_path.write_text("12345 | 2026-12-15T08:00:00", encoding="utf-8")
+            agora = datetime.now().timestamp()
+
+            with patch.object(pipeline_youtube, "LOCK_FILE", lock_path):
+                os.utime(lock_path, (agora - 3.5 * 3600, agora - 3.5 * 3600))
+                self.assertFalse(pipeline_youtube._adquirir_lock())
+
+                os.utime(lock_path, (agora - (4 * 3600 + 60), agora - (4 * 3600 + 60)))
+                self.assertTrue(pipeline_youtube._adquirir_lock())
+
+        ps1_path = Path(pipeline_youtube.BASE_DIR) / "agendar_pipelines_windows.ps1"
+        ps1_txt = ps1_path.read_text(encoding="utf-8")
+
+        self.assertRegex(
+            ps1_txt,
+            r'\$SettingsYouTube\s*=\s*New-ScheduledTaskSettingsSet[^\r\n]*(?:\r?\n[^\r\n]+)*?-ExecutionTimeLimit\s*\(New-TimeSpan\s+-Hours\s+4\)',
+        )
+        self.assertRegex(
+            ps1_txt,
+            r'\$SettingsKwai\s*=\s*New-ScheduledTaskSettingsSet[^\r\n]*(?:\r?\n[^\r\n]+)*?-ExecutionTimeLimit\s*\(New-TimeSpan\s+-Hours\s+2\)',
+        )
+
+        self.assertRegex(
+            ps1_txt,
+            r'(?s)Register-ScheduledTask\s+`?\s*-TaskName\s+"PoliticaDireta_Pipeline_YouTube".*?-Settings\s+\$SettingsYouTube\b',
+        )
+        self.assertRegex(
+            ps1_txt,
+            r'(?s)Register-ScheduledTask\s+`?\s*-TaskName\s+"PoliticaDireta_Pipeline_Kwai".*?-Settings\s+\$SettingsKwai\b',
+        )
 
 
 if __name__ == "__main__":

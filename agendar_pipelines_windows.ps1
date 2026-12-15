@@ -20,7 +20,14 @@ if (-not (Test-Path $PythonExe)) {
     throw "Python do ambiente virtual não encontrado em: $PythonExe"
 }
 
-$Settings = New-ScheduledTaskSettingsSet `
+$SettingsYouTube = New-ScheduledTaskSettingsSet `
+    -AllowStartIfOnBatteries `
+    -DontStopIfGoingOnBatteries `
+    -StartWhenAvailable `
+    -MultipleInstances IgnoreNew `
+    -ExecutionTimeLimit (New-TimeSpan -Hours 4)
+
+$SettingsKwai = New-ScheduledTaskSettingsSet `
     -AllowStartIfOnBatteries `
     -DontStopIfGoingOnBatteries `
     -StartWhenAvailable `
@@ -43,7 +50,7 @@ Register-ScheduledTask `
     -Description "Pipeline diário Política Direta (YouTube Shorts): métricas, download, Whisper, Gemini, FFmpeg e agendamento sem colisões (08h e 17h)." `
     -Action $ActionYouTube `
     -Trigger $TriggersYouTube `
-    -Settings $Settings `
+    -Settings $SettingsYouTube `
     -Force | Out-Null
 
 # 2. Pipeline Kwai — Diariamente às 09:00 e 18:00
@@ -62,7 +69,7 @@ Register-ScheduledTask `
     -Description "Pipeline diário Política Direta (Kwai via ADB/BlueStacks): publicação dos TOP 3 cortes + coleta de métricas (09h e 18h)." `
     -Action $ActionKwai `
     -Trigger $TriggersKwai `
-    -Settings $Settings `
+    -Settings $SettingsKwai `
     -Force | Out-Null
 
 Write-Host "`n✅ Tarefas registradas com sucesso no Agendador de Tarefas do Windows!`n" -ForegroundColor Green
