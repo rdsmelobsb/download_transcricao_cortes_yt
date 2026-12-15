@@ -13,6 +13,7 @@ cookies.txt
 !requirements.txt
 client_secrets.json
 token.json
+token_*.json
 .kwai_profile/
 
 # Pastas de saída, mídias e temporárias
