@@ -195,17 +195,145 @@ def formatar_descricao_completa(tarefa: dict[str, Any], tarefas_manifesto: Optio
     return _sanitizar_descricao_youtube("\n\n".join(partes))
 
 
+STATUS_SCAN_EDITADOS = {
+    manifesto.STATUS_AGUARDANDO_EDICAO,
+    "pronto",
+    manifesto.STATUS_PENDENTE,
+    manifesto.STATUS_RENDERIZADO,
+}
+
+
+def sincronizar_cortes_editados(
+    tarefas: list[dict[str, Any]],
+    base_dir: Optional[Path] = None,
+    editados_dir: Optional[Path] = None,
+    simular: bool = False,
+) -> list[dict[str, Any]]:
+    """
+    Escaneia temp/cortes_editados/ procurando Shorts editados pelo reelv3
+    (<id>_reelv3.mp4 ou <id>.mp4) e promove as tarefas elegíveis para editado_pronto.
+    """
+    base = base_dir if base_dir is not None else BASE_DIR
+    dir_editados = editados_dir if editados_dir is not None else (base / "temp" / "cortes_editados")
+    if not dir_editados.exists():
+        return []
+
+    base_resolvido = base.resolve()
+    updates: dict[str, dict[str, Any]] = {}
+    atualizadas: list[dict[str, Any]] = []
+
+    for t in tarefas:
+        if t.get("tipo") == "longo":
+            continue
+        status = t.get("status")
+        if status not in STATUS_SCAN_EDITADOS:
+            continue
+        if status == manifesto.STATUS_RENDERIZADO and t.get("editado_reelv3"):
+            continue
+
+        tid = t.get("id")
+        if not tid:
+            continue
+
+        candidatos = [
+            dir_editados / f"{tid}_reelv3.mp4",
+            dir_editados / f"{tid}.mp4",
+        ]
+        escolhido: Optional[Path] = None
+        for cand in candidatos:
+            if cand.exists() and cand.is_file() and cand.stat().st_size > 0:
+                escolhido = cand
+                break
+
+        if escolhido is None:
+            continue
+
+        try:
+            caminho_rel = escolhido.resolve().relative_to(base_resolvido).as_posix()
+        except ValueError:
+            caminho_rel = f"temp/cortes_editados/{escolhido.name}"
+
+        campos = {
+            "arquivo_final": caminho_rel,
+            "editado_reelv3": True,
+            "status": manifesto.STATUS_EDITADO_PRONTO,
+        }
+        t.update(campos)
+        updates[str(tid)] = dict(campos)
+        atualizadas.append(t)
+
+    if updates:
+        if not simular:
+            manifesto.atualizar_campos(updates)
+        acao = "detectado(s) (simulação)" if simular else "sincronizado(s)"
+        print(f"🎬 {len(updates)} Short(s) editado(s) pelo reelv3 {acao} em '{dir_editados.name}/':")
+        for item in atualizadas:
+            print(f"   • [{item.get('id')}] -> {item.get('arquivo_final')} (status: {item.get('status')})")
+
+    return atualizadas
+
+
+def deve_anexar_selo_short(
+    tarefa: dict[str, Any],
+    forcar_selo_editados: bool = False,
+) -> bool:
+    """Define se o selo/vinheta 9:16 deve ser anexado ao final do vídeo no upload."""
+    if tarefa.get("tipo") == "longo":
+        return False
+    if bool(tarefa.get("editado_reelv3")) and not forcar_selo_editados:
+        return False
+    return True
+
+
+def short_editado_valido(
+    tarefa: dict[str, Any],
+    base_dir: Optional[Path] = None,
+    editados_dir: Optional[Path] = None,
+) -> bool:
+    """
+    Valida se uma tarefa elegível pode ser publicada no modo --somente-editados:
+    vídeos longos 16:9 passam sempre; Shorts precisam de editado_reelv3=True e
+    arquivo válido dentro de temp/cortes_editados/.
+    """
+    if tarefa.get("tipo") == "longo":
+        return True
+    if not bool(tarefa.get("editado_reelv3")):
+        return False
+
+    arq_val = tarefa.get("arquivo_final")
+    if not arq_val:
+        return False
+
+    base = base_dir if base_dir is not None else BASE_DIR
+    dir_editados = editados_dir if editados_dir is not None else (base / "temp" / "cortes_editados")
+
+    p = Path(arq_val)
+    if not p.is_absolute():
+        p = base / p
+
+    try:
+        if not (p.exists() and p.is_file() and p.stat().st_size > 0):
+            return False
+        p.resolve().relative_to(dir_editados.resolve())
+        return True
+    except (OSError, ValueError):
+        return False
+
+
 def localizar_arquivo_video(tarefa: dict[str, Any]) -> Optional[Path]:
-    """Localiza o arquivo .mp4 renderizado correspondente à tarefa."""
-    if tarefa.get("arquivo_final"):
-        candidato = BASE_DIR / tarefa["arquivo_final"]
-        if candidato.exists():
+    """Localiza o arquivo .mp4 renderizado ou editado correspondente à tarefa."""
+    arq_val = tarefa.get("arquivo_final")
+    if arq_val:
+        p = Path(arq_val)
+        candidato = p if p.is_absolute() else (BASE_DIR / p)
+        if candidato.exists() and candidato.is_file() and candidato.stat().st_size > 0:
             return candidato
 
-    id_tarefa = tarefa["id"]
-    for p in OUTPUT_DIR.glob(f"corte_{id_tarefa}_*"):
-        if p.suffix.lower() == ".mp4":
-            return p
+    id_tarefa = tarefa.get("id")
+    if id_tarefa and OUTPUT_DIR.exists():
+        for p in sorted(OUTPUT_DIR.glob(f"corte_{id_tarefa}_*")):
+            if p.suffix.lower() == ".mp4" and p.is_file() and p.stat().st_size > 0:
+                return p
     return None
 
 
@@ -273,6 +401,7 @@ def fazer_upload_corte(
     privado: bool = False,
     dt_brt: Optional[datetime] = None,
     iso_utc: Optional[str] = None,
+    forcar_selo_editados: bool = False,
 ) -> Optional[str]:
     """
     Envia o corte para o YouTube via API e retorna o ID do vídeo publicado/agendado.
@@ -315,7 +444,7 @@ def fazer_upload_corte(
 
     caminho_upload = caminho_video
     eh_temp_yt = False
-    if not eh_longo:
+    if deve_anexar_selo_short(tarefa, forcar_selo_editados=forcar_selo_editados):
         try:
             caminho_upload, eh_temp_yt = _anexar_selo_youtube_short(caminho_video, tarefa["id"])
             if eh_temp_yt:
@@ -323,6 +452,8 @@ def fazer_upload_corte(
         except Exception as e:
             print(f"⚠️ Aviso ao anexar selo 9:16 (enviando sem selo): {e}")
             caminho_upload, eh_temp_yt = caminho_video, False
+    elif not eh_longo and bool(tarefa.get("editado_reelv3")) and not forcar_selo_editados:
+        print("🎬 Short editado pelo reelv3: pulando vinheta/selo 9:16 (upload direto preservando masterização -14 LUFS).")
 
     print(f"📤 Fazendo upload de '{caminho_upload.name}'...")
     print(f"📌 Título: {titulo_final}")
@@ -704,6 +835,16 @@ def main() -> None:
         default=[],
         help="Par 'DE=PARA' para aplicar em --corrigir-metadados (pode repetir).",
     )
+    parser.add_argument(
+        "--somente-editados",
+        action="store_true",
+        help="Publica Shorts apenas a partir de temp/cortes_editados/ (vídeos longos 16:9 continuam publicando normalmente).",
+    )
+    parser.add_argument(
+        "--forcar-selo-editados",
+        action="store_true",
+        help="Sobrescreve o upload direto e anexa o selo 9:16 mesmo em Shorts editados pelo reelv3.",
+    )
 
     args = parser.parse_args()
 
@@ -748,15 +889,18 @@ def main() -> None:
         print(f"❌ Configuração de grade inválida: {e}")
         sys.exit(1)
 
-    # 2. Filtra tarefas prontas para publicação (ignorando 'renderizado' cujo .mp4 já foi removido)
+    # 2. Sincroniza Shorts editados em temp/cortes_editados/ e filtra tarefas elegíveis
+    sincronizar_cortes_editados(tarefas, simular=args.simular)
+
+    status_publicaveis = {manifesto.STATUS_RENDERIZADO, manifesto.STATUS_EDITADO_PRONTO}
     todas_renderizadas = [
         t for t in tarefas
-        if t.get("status") == manifesto.STATUS_RENDERIZADO
+        if t.get("status") in status_publicaveis
     ]
     renderizadas_com_arquivo = [t for t in todas_renderizadas if localizar_arquivo_video(t) is not None]
     fantasmas = len(todas_renderizadas) - len(renderizadas_com_arquivo)
     if fantasmas > 0:
-        print(f"ℹ️  Ignorando {fantasmas} corte(s) com status 'renderizado' cujo arquivo .mp4 não existe mais em cortes_prontos/.")
+        print(f"ℹ️  Ignorando {fantasmas} corte(s) com status publicável cujo arquivo .mp4 não existe mais.")
 
     # Validade de timing (TTL): arquiva cortes velhos para não publicar notícia fora de hora
     agora_dt = datetime.now()
@@ -774,6 +918,14 @@ def main() -> None:
     expirados_ids: list[str] = []
     if args.max_idade_dias > 0 and not args.ids:
         limite_h = args.max_idade_dias * 24.0
+        for t in tarefas:
+            if t.get("status") == manifesto.STATUS_AGUARDANDO_EDICAO and _idade_horas(t) > limite_h:
+                tid = t.get("id")
+                if tid:
+                    expirados_ids.append(str(tid))
+                if not args.simular:
+                    t["status"] = manifesto.STATUS_EXPIRADO
+
         ativos_timing = []
         for t in renderizadas_com_arquivo:
             if _idade_horas(t) > limite_h:
@@ -788,6 +940,16 @@ def main() -> None:
             acao_ttl = "expirariam" if args.simular else "expirado(s) e arquivado(s)"
             print(f"⏳ Timing TTL ({args.max_idade_dias}d): {len(expirados_ids)} corte(s) antigo(s) {acao_ttl} ({manifesto.STATUS_EXPIRADO}).")
         renderizadas_com_arquivo = ativos_timing
+
+    if args.somente_editados:
+        antes_editados = len(renderizadas_com_arquivo)
+        renderizadas_com_arquivo = [t for t in renderizadas_com_arquivo if short_editado_valido(t)]
+        ignorados_nao_editados = antes_editados - len(renderizadas_com_arquivo)
+        if ignorados_nao_editados > 0:
+            print(
+                f"🎬 Modo --somente-editados: {ignorados_nao_editados} Short(s) bruto(s) "
+                "aguardando edição em temp/cortes_editados/ ignorado(s)."
+            )
 
     # Portão editorial antes da publicação (bloqueia cortes com baixa afinidade ou FORA_DO_NICHO)
     def _passa_afinidade_yt(tarefa: dict[str, Any]) -> bool:
@@ -809,8 +971,12 @@ def main() -> None:
     renderizadas = ponderador_fila.rankear_tarefas(renderizadas, agora=agora_dt)
 
     if not renderizadas:
-        print("⚠️ Nenhum corte elegível com status 'renderizado' encontrado no manifesto!")
-        print("-> Execute primeiro: python cortes.py para gerar os arquivos de vídeo.")
+        if args.somente_editados:
+            print("⚠️ Nenhum Short editado em 'temp/cortes_editados/' ou vídeo longo elegível encontrado!")
+            print("-> Edite os Shorts via reelv3 e salve em temp/cortes_editados/<id>_reelv3.mp4 (ou <id>.mp4).")
+        else:
+            print("⚠️ Nenhum corte elegível com status 'renderizado' ou 'editado_pronto' encontrado no manifesto!")
+            print("-> Execute primeiro: python cortes.py para gerar os arquivos de vídeo.")
         sys.exit(0)
 
     if args.ids:
@@ -943,6 +1109,18 @@ def main() -> None:
         plano = [(t, None, None) for t in itens_envio]
 
     if args.simular:
+        print("\n🎬 Resumo do modo de upload por item (simulação):")
+        for tarefa, dt_brt, _ in plano:
+            arq = localizar_arquivo_video(tarefa)
+            nome_arq = arq.name if arq else "(não encontrado)"
+            if tarefa.get("tipo") == "longo":
+                modo_label = "[LONGO 16:9]"
+            elif deve_anexar_selo_short(tarefa, forcar_selo_editados=args.forcar_selo_editados):
+                modo_label = "[COM SELO 9:16]"
+            else:
+                modo_label = "[DIRETO reelv3 - sem selo]"
+            slot_txt = f" | {agendador.formatar_data_br(dt_brt)}" if dt_brt else ""
+            print(f"   • {tarefa['id']} {modo_label} -> {nome_arq}{slot_txt}")
         print("🧪 Modo --simular ativo: nenhum upload foi realizado e o manifesto não foi alterado.")
         sys.exit(0)
 
@@ -967,6 +1145,7 @@ def main() -> None:
                 privado=args.privado,
                 dt_brt=dt_brt,
                 iso_utc=iso_utc,
+                forcar_selo_editados=args.forcar_selo_editados,
             )
         except googleapiclient.errors.HttpError as e:
             erro_str = str(e)

@@ -1,4 +1,5 @@
 import argparse
+import json
 import time
 from datetime import datetime
 from pathlib import Path
@@ -23,6 +24,20 @@ PREFIXOS_INTERNOS_TEMP: tuple[str, ...] = (
 MAX_DIAS_AGUARDANDO_KWAI_PADRAO: int = 7
 
 YOUTUBE_LOCK_FILE = TEMP_DIR / ".pipeline_youtube.lock"
+FILA_EDICAO_DIR = TEMP_DIR / "fila_edicao"
+CORTES_EDITADOS_DIR = TEMP_DIR / "cortes_editados"
+
+STATUS_PROTEGIDOS_FILA_EDICAO: set[str] = {
+    manifesto.STATUS_PENDENTE,
+    manifesto.STATUS_AGUARDANDO_EDICAO,
+    manifesto.STATUS_EDITADO_PRONTO,
+    manifesto.STATUS_RENDERIZADO,
+}
+STATUS_LIMPAVEIS_FILA_EDICAO: set[str] = {
+    manifesto.STATUS_PUBLICADO,
+    manifesto.STATUS_EXPIRADO,
+    manifesto.STATUS_DESCARTADO,
+}
 
 CACHES_PRESERVADOS_TEMP: set[str] = {
     "norm_abertura_16x9.mp4",
@@ -60,6 +75,30 @@ def _remover_arquivo_seguro(caminho: Path, simular: bool) -> tuple[bool, int, Op
         return False, 0, str(exc)
 
 
+def _resolver_caminho_relativo(caminho: str | Path, base_dir: Path) -> Path:
+    """Resolve um caminho relativo contra base_dir mantendo caminhos absolutos."""
+    p = Path(caminho)
+    return p if p.is_absolute() else base_dir / p
+
+
+def _primeiro_arquivo_existente(candidatos: list[Path]) -> Optional[Path]:
+    """Retorna o primeiro caminho existente que seja um arquivo regular."""
+    for candidato in candidatos:
+        if candidato.exists() and candidato.is_file():
+            return candidato
+    return None
+
+
+def _arquivo_valido(caminho: Optional[Path]) -> bool:
+    """Verifica se o caminho existe e tem tamanho maior que zero bytes."""
+    if caminho is None or not caminho.exists():
+        return False
+    try:
+        return caminho.stat().st_size > 0
+    except OSError:
+        return False
+
+
 def _localizar_midia_tarefa(
     tarefa: dict[str, Any],
     base_dir: Path,
@@ -68,9 +107,7 @@ def _localizar_midia_tarefa(
     """Localiza o arquivo de saída de uma tarefa via arquivo_final ou fallback em output_dir."""
     arquivo_final = tarefa.get("arquivo_final")
     if arquivo_final:
-        candidato = Path(arquivo_final)
-        if not candidato.is_absolute():
-            candidato = base_dir / candidato
+        candidato = _resolver_caminho_relativo(arquivo_final, base_dir)
         if candidato.exists():
             return candidato
 
@@ -108,14 +145,35 @@ def video_original_elegivel(
         status = tarefa.get("status")
         if status == manifesto.STATUS_PENDENTE:
             return False, "possui_corte_pendente"
+        if status == manifesto.STATUS_AGUARDANDO_EDICAO:
+            candidatos_bruto: list[Path] = []
+            arquivo_bruto = tarefa.get("arquivo_bruto_16x9")
+            if arquivo_bruto:
+                candidatos_bruto.append(_resolver_caminho_relativo(arquivo_bruto, base_dir))
+            tid = tarefa.get("id")
+            if tid:
+                candidatos_bruto.append(base_dir / "temp" / "fila_edicao" / f"{tid}_raw16x9.mp4")
+            midia_bruta = _primeiro_arquivo_existente(candidatos_bruto)
+            if not _arquivo_valido(midia_bruta):
+                return False, "corte_bruto_16x9_invalido"
+        if status == manifesto.STATUS_EDITADO_PRONTO:
+            candidatos_editado: list[Path] = []
+            midia_editada = _localizar_midia_tarefa(tarefa, base_dir=base_dir, output_dir=output_dir)
+            if midia_editada is not None:
+                candidatos_editado.append(midia_editada)
+            tid = tarefa.get("id")
+            if tid:
+                editados_dir = base_dir / "temp" / "cortes_editados"
+                candidatos_editado.extend([
+                    editados_dir / f"{tid}_reelv3.mp4",
+                    editados_dir / f"{tid}.mp4",
+                ])
+            alvo_editado = _primeiro_arquivo_existente(candidatos_editado)
+            if not _arquivo_valido(alvo_editado):
+                return False, "corte_editado_invalido"
         if status == manifesto.STATUS_RENDERIZADO:
             midia = _localizar_midia_tarefa(tarefa, base_dir=base_dir, output_dir=output_dir)
-            if midia is None or not midia.exists():
-                return False, "corte_renderizado_invalido"
-            try:
-                if midia.stat().st_size <= 0:
-                    return False, "corte_renderizado_invalido"
-            except OSError:
+            if not _arquivo_valido(midia):
                 return False, "corte_renderizado_invalido"
 
     demanda_file = base_dir / "temp" / "demanda_longos.json"
@@ -248,17 +306,28 @@ def limpar_cortes_prontos(
             continue
 
         caminhos: list[Path] = []
+        vistos_resolved: set[Path] = set()
+
+        def _adicionar_candidato(candidato: Optional[Path]) -> None:
+            if candidato is None or not candidato.exists() or not candidato.is_file():
+                return
+            resolvido = candidato.resolve()
+            if resolvido not in vistos_resolved:
+                vistos_resolved.add(resolvido)
+                caminhos.append(candidato)
+
         midia = _localizar_midia_tarefa(tarefa, base_dir=base_dir, output_dir=output_dir)
-        if midia is not None and midia.exists():
-            caminhos.append(midia)
+        _adicionar_candidato(midia)
+
+        tid = tarefa.get("id")
+        if tid:
+            editados_dir = base_dir / "temp" / "cortes_editados"
+            _adicionar_candidato(editados_dir / f"{tid}_reelv3.mp4")
+            _adicionar_candidato(editados_dir / f"{tid}.mp4")
 
         thumb_rel = tarefa.get("thumbnail_path")
         if thumb_rel:
-            thumb_path = Path(thumb_rel)
-            if not thumb_path.is_absolute():
-                thumb_path = base_dir / thumb_path
-            if thumb_path.exists():
-                caminhos.append(thumb_path)
+            _adicionar_candidato(_resolver_caminho_relativo(thumb_rel, base_dir))
 
         if not caminhos:
             continue
@@ -285,6 +354,69 @@ def limpar_cortes_prontos(
     if updates:
         fn = atualizar_manifesto_fn or manifesto.atualizar_campos
         fn(updates)
+
+    return resultado
+
+
+def limpar_fila_edicao(
+    tarefas: list[dict[str, Any]],
+    fila_edicao_dir: Optional[Path] = None,
+    base_dir: Path = BASE_DIR,
+    simular: bool = False,
+) -> dict[str, Any]:
+    """Remove clipes brutos 16:9 e SRTs da fila de edição apenas para tarefas finalizadas ou descartadas."""
+    resultado: dict[str, Any] = {
+        "removidos": 0,
+        "bytes_liberados": 0,
+        "erros": 0,
+        "arquivos": [],
+    }
+    alvo_dir = fila_edicao_dir if fila_edicao_dir is not None else (base_dir / "temp" / "fila_edicao")
+    if not alvo_dir.exists():
+        return resultado
+
+    alvo_dir_resolved = alvo_dir.resolve()
+    vistos_resolved: set[Path] = set()
+
+    for tarefa in tarefas:
+        if tarefa.get("status") not in STATUS_LIMPAVEIS_FILA_EDICAO:
+            continue
+
+        candidatos: list[Path] = []
+        for campo in ("arquivo_bruto_16x9", "srt_corte"):
+            valor = tarefa.get(campo)
+            if valor:
+                candidatos.append(_resolver_caminho_relativo(valor, base_dir))
+
+        tid = tarefa.get("id")
+        if tid:
+            candidatos.extend([
+                alvo_dir / f"{tid}_raw16x9.mp4",
+                alvo_dir / f"{tid}.srt",
+            ])
+
+        for caminho in candidatos:
+            if not caminho.exists() or not caminho.is_file():
+                continue
+            resolvido = caminho.resolve()
+            if resolvido == alvo_dir_resolved:
+                continue
+            try:
+                resolvido.relative_to(alvo_dir_resolved)
+            except ValueError:
+                continue
+            if resolvido in vistos_resolved:
+                continue
+            vistos_resolved.add(resolvido)
+
+            ok, bytes_lib, err = _remover_arquivo_seguro(caminho, simular=simular)
+            if ok:
+                resultado["removidos"] += 1
+                resultado["bytes_liberados"] += bytes_lib
+                resultado["arquivos"].append(str(caminho))
+            else:
+                resultado["erros"] += 1
+                print(f"[limpeza] Aviso: falha ao remover {caminho.name}: {err}")
 
     return resultado
 
@@ -382,6 +514,7 @@ def executar_limpeza(
             max_dias_aguardando_kwai=max_dias_kwai,
             simular=simular,
         )
+        resultados["fila_edicao"] = limpar_fila_edicao(tarefas, simular=simular)
 
     if executar_todas or somente_temporarios:
         resultados["temporarios"] = limpar_temporarios_internos(

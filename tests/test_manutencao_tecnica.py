@@ -68,10 +68,14 @@ class TestManutencaoTecnica(unittest.TestCase):
             r'\$SettingsKwai\s*=\s*New-ScheduledTaskSettingsSet[^\r\n]*(?:\r?\n[^\r\n]+)*?-ExecutionTimeLimit\s*\(New-TimeSpan\s+-Hours\s+2\)',
         )
 
-        self.assertRegex(
-            ps1_txt,
-            r'(?s)Register-ScheduledTask\s+`?\s*-TaskName\s+"PoliticaDireta_Pipeline_YouTube".*?-Settings\s+\$SettingsYouTube\b',
-        )
+        for nome_tarefa_yt in (
+            "PoliticaDireta_Pipeline_YouTube_Coleta",
+            "PoliticaDireta_Pipeline_YouTube_Publicar",
+        ):
+            self.assertRegex(
+                ps1_txt,
+                rf'(?s)Register-ScheduledTask\s+`?\s*-TaskName\s+"{nome_tarefa_yt}".*?-Settings\s+\$SettingsYouTube\b',
+            )
         self.assertRegex(
             ps1_txt,
             r'(?s)Register-ScheduledTask\s+`?\s*-TaskName\s+"PoliticaDireta_Pipeline_Kwai".*?-Settings\s+\$SettingsKwai\b',

@@ -5,8 +5,9 @@
 
 .DESCRIPTION
     Grade diária configurada:
-      - PoliticaDireta_Pipeline_YouTube : 08:00 e 17:00 (todos os dias)
-      - PoliticaDireta_Pipeline_Kwai    : 09:00 e 18:00 (todos os dias)
+      - PoliticaDireta_Pipeline_YouTube_Coleta   : 08:00 e 16:00 (todos os dias)
+      - PoliticaDireta_Pipeline_YouTube_Publicar : 11:00 e 19:00 (todos os dias)
+      - PoliticaDireta_Pipeline_Kwai             : 09:00 e 18:00 (todos os dias)
 
     Pode ser executado novamente a qualquer momento para recriar/atualizar as tarefas.
 #>
@@ -34,22 +35,44 @@ $SettingsKwai = New-ScheduledTaskSettingsSet `
     -MultipleInstances IgnoreNew `
     -ExecutionTimeLimit (New-TimeSpan -Hours 2)
 
-# 1. Pipeline YouTube — Diariamente às 08:00 e 17:00
-$ActionYouTube = New-ScheduledTaskAction `
+# Remove tarefa legada única do YouTube, se existir
+Unregister-ScheduledTask -TaskName "PoliticaDireta_Pipeline_YouTube" -Confirm:$false -ErrorAction SilentlyContinue
+
+# 1a. Pipeline YouTube (Fase Coleta) — Diariamente às 08:00 e 16:00
+$ActionYouTubeColeta = New-ScheduledTaskAction `
     -Execute $PythonExe `
-    -Argument "pipeline_youtube.py" `
+    -Argument "pipeline_youtube.py --fase coleta" `
     -WorkingDirectory $ProjectDir
 
-$TriggersYouTube = @(
+$TriggersYouTubeColeta = @(
     (New-ScheduledTaskTrigger -Daily -At "08:00"),
-    (New-ScheduledTaskTrigger -Daily -At "17:00")
+    (New-ScheduledTaskTrigger -Daily -At "16:00")
 )
 
 Register-ScheduledTask `
-    -TaskName "PoliticaDireta_Pipeline_YouTube" `
-    -Description "Pipeline diário Política Direta (YouTube Shorts): métricas, download, Whisper, Gemini, FFmpeg e agendamento sem colisões (08h e 17h)." `
-    -Action $ActionYouTube `
-    -Trigger $TriggersYouTube `
+    -TaskName "PoliticaDireta_Pipeline_YouTube_Coleta" `
+    -Description "Pipeline diário Política Direta (YouTube - Coleta): métricas, radar, download, Whisper, Gemini e renderização bruto16x9 (08h e 16h)." `
+    -Action $ActionYouTubeColeta `
+    -Trigger $TriggersYouTubeColeta `
+    -Settings $SettingsYouTube `
+    -Force | Out-Null
+
+# 1b. Pipeline YouTube (Fase Publicar) — Diariamente às 11:00 e 19:00
+$ActionYouTubePublicar = New-ScheduledTaskAction `
+    -Execute $PythonExe `
+    -Argument "pipeline_youtube.py --fase publicar" `
+    -WorkingDirectory $ProjectDir
+
+$TriggersYouTubePublicar = @(
+    (New-ScheduledTaskTrigger -Daily -At "11:00"),
+    (New-ScheduledTaskTrigger -Daily -At "19:00")
+)
+
+Register-ScheduledTask `
+    -TaskName "PoliticaDireta_Pipeline_YouTube_Publicar" `
+    -Description "Pipeline diário Política Direta (YouTube - Publicar): publicação de cortes editados, ponte Shorts -> Longos e limpeza (11h e 19h)." `
+    -Action $ActionYouTubePublicar `
+    -Trigger $TriggersYouTubePublicar `
     -Settings $SettingsYouTube `
     -Force | Out-Null
 

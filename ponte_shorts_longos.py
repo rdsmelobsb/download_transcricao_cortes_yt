@@ -325,18 +325,24 @@ def resgatar_fonte(video_path_nome: str, simular: bool = False) -> Optional[Path
     url = f"https://www.youtube.com/watch?v={yt_id}"
     out_tpl = str(destino.with_suffix("")) + ".%(ext)s"
     ydl_opts: dict[str, Any] = {
-        "format": "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
-        "outtmpl": out_tpl,
+        "format": "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best",
         "merge_output_format": "mp4",
+        "outtmpl": out_tpl,
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
-        "js_runtimes": {"node": {"path": None}},
+        "js_runtimes": {"deno": {"path": None}, "node": {"path": None}},
         "remote_components": ["ejs:github"],
+        "http_headers": {"Accept-Language": "pt-BR,pt;q=0.9"},
+        "extractor_args": {
+            "youtube": {"lang": ["pt"]},
+            "youtubetab": {"skip": ["authcheck"]},
+        },
     }
     cookies = BASE_DIR / "cookies.txt"
     if cookies.exists():
         ydl_opts["cookiefile"] = str(cookies)
+        print("-> Usando cookies de autenticação em: cookies.txt")
 
     print(f"📥 Resgatando vídeo fonte '{destino.name}' via yt-dlp...")
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:

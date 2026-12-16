@@ -12,7 +12,7 @@ Cada item possui:
     title            str
     start / end      float Segundos
     titulo_capa, texto_publicacao, hashtags
-    status           str   "pendente" | "renderizado" | "publicado"
+    status           str   "pendente" | "aguardando_edicao" | "editado_pronto" | "renderizado" | "publicado"
     criado_em        str   ISO 8601
     arquivo_final    str|None  Caminho relativo do último corte renderizado
     modo             str|None  Modo FFmpeg usado na última renderização
@@ -30,11 +30,15 @@ from typing import Any, Optional
 BASE_DIR = Path(__file__).resolve().parent
 TEMP_DIR = BASE_DIR / "temp"
 OUTPUT_DIR = BASE_DIR / "cortes_prontos"
+FILA_EDICAO_DIR = TEMP_DIR / "fila_edicao"
+CORTES_EDITADOS_DIR = TEMP_DIR / "cortes_editados"
 MANIFESTO_FILE = TEMP_DIR / "tarefas_corte.json"
 MANIFESTO_LEGADO_FILE = TEMP_DIR / "tarefas_corte.legacy.json"
 VIDEOS_VETADOS_FILE = TEMP_DIR / "videos_vetados.json"
 
 STATUS_PENDENTE = "pendente"
+STATUS_AGUARDANDO_EDICAO = "aguardando_edicao"
+STATUS_EDITADO_PRONTO = "editado_pronto"
 STATUS_RENDERIZADO = "renderizado"
 STATUS_PUBLICADO = "publicado"
 STATUS_DESCARTADO = "descartado_afinidade"
@@ -311,7 +315,7 @@ def substituir_cortes_do_video(
     do_video = [t for t in tarefas if t["video_path"] == video_path]
     publicados = [t for t in do_video if t.get("status") == STATUS_PUBLICADO]
     removidas = [t for t in do_video if t.get("status") != STATUS_PUBLICADO]
-    sobrescritas = [t for t in removidas if t.get("status") == STATUS_RENDERIZADO]
+    sobrescritas = [t for t in removidas if t.get("status") in (STATUS_RENDERIZADO, STATUS_AGUARDANDO_EDICAO, STATUS_EDITADO_PRONTO)]
 
     restantes = [t for t in tarefas if t["video_path"] != video_path] + publicados
 
