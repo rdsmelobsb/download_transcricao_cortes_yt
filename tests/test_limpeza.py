@@ -694,3 +694,127 @@ class TestIntegracaoPipelines(unittest.TestCase):
         ultimo_nome, ultimo_cmd = comandos[-1]
         self.assertIn("3/3", ultimo_nome)
         self.assertEqual(ultimo_cmd[1:], ["limpeza.py", "--somente-cortes"])
+
+
+class TestArquivarBrutosLegados(unittest.TestCase):
+    def _amostra_tarefas(self):
+        return [
+            {
+                "id": "leg_raw_1",
+                "tipo": "short",
+                "status": manifesto.STATUS_RENDERIZADO,
+                "editado_reelv3": False,
+                "youtube_video_id": None,
+                "criado_em": "2026-11-01T10:00:00",
+                "title": "Short bruto legado 1",
+            },
+            {
+                "id": "leg_raw_2",
+                "status": manifesto.STATUS_RENDERIZADO,
+                "criado_em": "2026-11-02T10:00:00",
+                "title": "Short bruto legado sem tipo",
+            },
+            {
+                "id": "longo_1",
+                "tipo": "longo",
+                "status": manifesto.STATUS_RENDERIZADO,
+                "editado_reelv3": False,
+                "criado_em": "2026-11-03T10:00:00",
+                "title": "Video longo renderizado",
+            },
+            {
+                "id": "pub_1",
+                "tipo": "short",
+                "status": manifesto.STATUS_PUBLICADO,
+                "editado_reelv3": False,
+                "youtube_video_id": "yt_pub_1",
+                "criado_em": "2026-11-04T10:00:00",
+                "title": "Short publicado",
+            },
+            {
+                "id": "rend_yt_1",
+                "tipo": "short",
+                "status": manifesto.STATUS_RENDERIZADO,
+                "editado_reelv3": False,
+                "youtube_video_id": "yt_sched_1",
+                "criado_em": "2026-11-05T10:00:00",
+                "title": "Short renderizado com youtube_video_id",
+            },
+            {
+                "id": "rend_reelv3_1",
+                "tipo": "short",
+                "status": manifesto.STATUS_RENDERIZADO,
+                "editado_reelv3": True,
+                "criado_em": "2026-11-06T10:00:00",
+                "title": "Short renderizado editado reelv3",
+            },
+            {
+                "id": "edit_pronto_1",
+                "tipo": "short",
+                "status": manifesto.STATUS_EDITADO_PRONTO,
+                "editado_reelv3": True,
+                "criado_em": "2026-11-07T10:00:00",
+                "title": "Short editado pronto",
+            },
+            {
+                "id": "aguardando_1",
+                "tipo": "short",
+                "status": manifesto.STATUS_AGUARDANDO_EDICAO,
+                "criado_em": "2026-11-08T10:00:00",
+                "title": "Short aguardando edicao",
+            },
+        ]
+
+    def test_simular_seleciona_apenas_brutos_legados_e_nao_atualiza_manifesto(self):
+        tarefas = self._amostra_tarefas()
+        chamadas = []
+
+        res = limpeza.arquivar_brutos_legados(
+            tarefas,
+            simular=True,
+            atualizar_manifesto_fn=lambda u: chamadas.append(u) or len(u),
+        )
+
+        self.assertEqual(res["arquivados"], 2)
+        self.assertEqual(res["ids"], ["leg_raw_1", "leg_raw_2"])
+        self.assertTrue(res["simulado"])
+        self.assertEqual(chamadas, [])
+
+    def test_execucao_atualiza_apenas_brutos_legados_e_preserva_demais_status(self):
+        tarefas = self._amostra_tarefas()
+        updates_recebidos = {}
+
+        def fake_update(updates):
+            updates_recebidos.update(updates)
+            return len(updates)
+
+        res = limpeza.arquivar_brutos_legados(
+            tarefas,
+            simular=False,
+            atualizar_manifesto_fn=fake_update,
+        )
+
+        self.assertEqual(res["arquivados"], 2)
+        self.assertEqual(res["ids"], ["leg_raw_1", "leg_raw_2"])
+        self.assertFalse(res["simulado"])
+        self.assertEqual(set(updates_recebidos.keys()), {"leg_raw_1", "leg_raw_2"})
+
+        for tid in ("leg_raw_1", "leg_raw_2"):
+            self.assertEqual(updates_recebidos[tid]["status"], manifesto.STATUS_EXPIRADO)
+            self.assertEqual(updates_recebidos[tid]["motivo_arquivamento"], "backlog_bruto_pre_reelv3")
+            self.assertTrue(updates_recebidos[tid]["arquivado_em"])
+
+        for tid_preservado in ("longo_1", "pub_1", "rend_yt_1", "rend_reelv3_1", "edit_pronto_1", "aguardando_1"):
+            self.assertNotIn(tid_preservado, updates_recebidos)
+
+    def test_cli_arquivar_brutos_legados_dry_run_nao_muta_manifesto(self):
+        tarefas = self._amostra_tarefas()
+        with (
+            patch("limpeza.manifesto.carregar", return_value=tarefas),
+            patch("limpeza.manifesto.atualizar_campos") as mock_atualizar,
+            patch("limpeza.executar_limpeza") as mock_exec,
+        ):
+            limpeza.main(["--arquivar-brutos-legados", "--dry-run"])
+
+        mock_atualizar.assert_not_called()
+        mock_exec.assert_not_called()

@@ -81,6 +81,46 @@ PALAVRAS_BLOQUEADAS_INSTITUCIONAIS_CONGRESSO: tuple[str, ...] = (
     "festival",
 )
 
+PALAVRAS_BLOQUEADAS_LIFESTYLE_SAUDE: tuple[str, ...] = (
+    "autocuidado",
+    "cuida da sua saude",
+    "bem-estar",
+    "bem estar",
+    "qualidade de vida",
+    "vida saudavel",
+    "habitos saudaveis",
+    "dicas de saude",
+    "saude emocional",
+    "saude fisica e mental",
+)
+
+PALAVRAS_EXCECAO_LEGISLATIVA: tuple[str, ...] = (
+    "pl",
+    "pec",
+    "mp",
+    "projeto de lei",
+    "aprova",
+    "aprovado",
+    "aprovada",
+    "votacao",
+    "vota",
+    "senado aprova",
+    "camara aprova",
+    "congresso",
+    "plenario",
+    "comissao",
+    "cpi",
+    "sus",
+    "anvisa",
+    "orcamento",
+    "lei",
+    "verba",
+    "recurso",
+    "piso salarial",
+)
+
+_EXCECOES_PALAVRA_EXATA: set[str] = {"pl", "pec", "mp", "sus", "cpi", "lei", "vota", "anvisa"}
+
 FORMATO_VIDEO_PADRAO: str = "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best"
 
 def _opcoes_base_ydl(output_template: str) -> dict:
@@ -124,6 +164,29 @@ def _termo_casa_titulo(termo_norm: str, titulo_norm: str) -> bool:
     return bool(re.search(rf"(?<!\w){re.escape(termo_norm)}{sufixo}", titulo_norm))
 
 
+def _termo_excecao_casa_titulo(termo_norm: str, titulo_norm: str) -> bool:
+    """Verifica se termo de exceção aparece no título, exigindo palavra inteira para siglas curtas."""
+    if not termo_norm or not titulo_norm:
+        return False
+    if termo_norm in _EXCECOES_PALAVRA_EXATA:
+        return bool(re.search(rf"(?<!\w){re.escape(termo_norm)}(?!\w)", titulo_norm))
+    return _termo_casa_titulo(termo_norm, titulo_norm)
+
+
+def _deduplicar_termos(termos: list) -> list[str]:
+    """Normaliza e remove duplicatas preservando a primeira grafia de cada termo."""
+    combinadas: list[str] = []
+    vistos: set[str] = set()
+    for termo in termos:
+        if not termo or not str(termo).strip():
+            continue
+        norm = _normalizar_texto(str(termo))
+        if norm and norm not in vistos:
+            vistos.add(norm)
+            combinadas.append(str(termo).strip())
+    return combinadas
+
+
 def combinar_palavras_bloqueadas(canal: dict) -> list[str]:
     """Combina a blacklist padrão com os termos específicos do canal sem duplicatas."""
     usar_padrao = canal.get("usar_bloqueios_padrao", True)
@@ -144,16 +207,15 @@ def combinar_palavras_bloqueadas(canal: dict) -> list[str]:
     if usar_padrao and eh_congresso:
         base.extend(PALAVRAS_BLOQUEADAS_INSTITUCIONAIS_CONGRESSO)
     especificas = canal.get("palavras_bloqueadas") or []
-    combinadas: list[str] = []
-    vistos: set[str] = set()
-    for termo in [*base, *especificas]:
-        if not termo or not str(termo).strip():
-            continue
-        norm = _normalizar_texto(str(termo))
-        if norm and norm not in vistos:
-            vistos.add(norm)
-            combinadas.append(str(termo).strip())
-    return combinadas
+    return _deduplicar_termos([*base, *especificas])
+
+
+def combinar_palavras_bloqueadas_lifestyle(canal: dict) -> list[str]:
+    """Combina os termos padrão de lifestyle/saúde com os específicos do canal sem duplicatas."""
+    usar_padrao = canal.get("usar_bloqueios_padrao", True)
+    base = list(PALAVRAS_BLOQUEADAS_LIFESTYLE_SAUDE) if usar_padrao else []
+    especificas = canal.get("palavras_bloqueadas_lifestyle") or []
+    return _deduplicar_termos([*base, *especificas])
 
 
 def criar_filtro_video(
@@ -161,6 +223,8 @@ def criar_filtro_video(
     duracao_max: Optional[int] = None,
     palavras_bloqueadas: Optional[list[str]] = None,
     palavras_obrigatorias: Optional[list[str]] = None,
+    palavras_bloqueadas_condicionais: Optional[list[str]] = None,
+    palavras_excecao_condicional: Optional[list[str]] = None,
 ):
     """
     Cria uma função match_filter para o yt-dlp ignorar lives, filtrar por duração
@@ -168,6 +232,15 @@ def criar_filtro_video(
     """
     bloqueadas_norm = [_normalizar_texto(p) for p in (palavras_bloqueadas or []) if p and p.strip()]
     obrigatorias_norm = [_normalizar_texto(p) for p in (palavras_obrigatorias or []) if p and p.strip()]
+    condicionais_norm = [
+        _normalizar_texto(p) for p in (palavras_bloqueadas_condicionais or []) if p and str(p).strip()
+    ]
+    excecoes_raw = (
+        PALAVRAS_EXCECAO_LEGISLATIVA
+        if palavras_excecao_condicional is None
+        else palavras_excecao_condicional
+    )
+    excecoes_norm = [_normalizar_texto(p) for p in excecoes_raw if p and str(p).strip()]
 
     def _filtro(info: dict, *, incomplete: bool) -> Optional[str]:
         if incomplete:
@@ -188,6 +261,12 @@ def criar_filtro_video(
             for termo in bloqueadas_norm:
                 if _termo_casa_titulo(termo, titulo_norm):
                     return f"Ignorado (filtro editorial — bloqueado '{termo}'): {info.get('title')}"
+
+            for termo in condicionais_norm:
+                if _termo_casa_titulo(termo, titulo_norm) and not any(
+                    _termo_excecao_casa_titulo(exc, titulo_norm) for exc in excecoes_norm
+                ):
+                    return f"Ignorado (filtro editorial lifestyle — bloqueado '{termo}'): {info.get('title')}"
 
             if obrigatorias_norm and not any(_termo_casa_titulo(termo, titulo_norm) for termo in obrigatorias_norm):
                 return f"Ignorado (filtro editorial — fora do nicho): {info.get('title')}"
@@ -272,6 +351,8 @@ def monitorar_canais(config_path: Path = CANAIS_FILE, dry_run: bool = False) -> 
         duracao_max = canal.get("duracao_max_segundos")
         palavras_bloqueadas = combinar_palavras_bloqueadas(canal)
         palavras_obrigatorias = canal.get("palavras_obrigatorias") or []
+        palavras_bloqueadas_condicionais = combinar_palavras_bloqueadas_lifestyle(canal)
+        palavras_excecao_condicional = canal.get("palavras_excecao_legislativa")
 
         print(f"\n=== Verificando: {nome} (últimos {max_recentes} vídeos) ===")
 
@@ -290,6 +371,8 @@ def monitorar_canais(config_path: Path = CANAIS_FILE, dry_run: bool = False) -> 
                 duracao_max,
                 palavras_bloqueadas=palavras_bloqueadas,
                 palavras_obrigatorias=palavras_obrigatorias,
+                palavras_bloqueadas_condicionais=palavras_bloqueadas_condicionais,
+                palavras_excecao_condicional=palavras_excecao_condicional,
             ),
         })
 

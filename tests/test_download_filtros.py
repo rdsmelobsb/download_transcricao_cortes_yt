@@ -290,6 +290,103 @@ class TestDownloadFiltros(unittest.TestCase):
             filtro({"title": "Câmara aprova novas regras para concurso público federal", "duration": 600}, incomplete=False)
         )
 
+    def test_bloqueia_lifestyle_saude_na_tv_senado_preservando_pautas_legislativas(self):
+        canais = json.loads(CANAIS_PATH.read_text(encoding="utf-8"))
+        senado = next(c for c in canais if c.get("nome") == "SENADO FEDERAL")
+        filtro = download.criar_filtro_video(
+            duracao_min=senado.get("duracao_min_segundos"),
+            duracao_max=senado.get("duracao_max_segundos"),
+            palavras_bloqueadas=download.combinar_palavras_bloqueadas(senado),
+            palavras_obrigatorias=senado.get("palavras_obrigatorias"),
+            palavras_bloqueadas_condicionais=download.combinar_palavras_bloqueadas_lifestyle(senado),
+            palavras_excecao_condicional=senado.get("palavras_excecao_legislativa"),
+        )
+
+        bloqueados = [
+            "O autocuidado - você cuida da sua saúde?",
+            "Bem-estar e qualidade de vida na TV Senado",
+            "Plantas medicinais e bem-estar no dia a dia",
+            "Dicas de saúde emocional e sustentabilidade no trabalho",
+        ]
+        for titulo in bloqueados:
+            with self.subTest(bloqueado=titulo):
+                motivo = filtro({"title": titulo, "duration": 900}, incomplete=False)
+                self.assertIsNotNone(motivo)
+                self.assertIn("filtro editorial lifestyle", motivo)
+
+        preservados = [
+            "Senado aprova PL sobre autocuidado e atendimento no SUS",
+            "PEC da qualidade de vida no trabalho entra em votação",
+            "Anvisa debate regras de bem-estar e medicamentos",
+        ]
+        for titulo in preservados:
+            with self.subTest(preservado=titulo):
+                self.assertIsNone(filtro({"title": titulo, "duration": 900}, incomplete=False))
+
+    def test_termo_excecao_palavra_exata_evita_falsos_positivos(self):
+        self.assertFalse(download._termo_excecao_casa_titulo("pl", "plantas medicinais e bem-estar"))
+        self.assertFalse(download._termo_excecao_casa_titulo("sus", "sustentabilidade e saude emocional"))
+        self.assertTrue(download._termo_excecao_casa_titulo("pl", "senado aprova pl sobre autocuidado"))
+        self.assertTrue(download._termo_excecao_casa_titulo("sus", "atendimento no sus em debate"))
+
+    def test_combinar_palavras_bloqueadas_lifestyle_mescla_deduplica_e_opt_out(self):
+        combinada = download.combinar_palavras_bloqueadas_lifestyle(
+            {"palavras_bloqueadas_lifestyle": ["Autocuidado", "terapia holistica", "BEM-ESTAR"]}
+        )
+        norm = [download._normalizar_texto(t) for t in combinada]
+        self.assertIn("terapia holistica", norm)
+        self.assertEqual(norm.count("autocuidado"), 1)
+        self.assertEqual(norm.count("bem-estar"), 1)
+        for termo in download.PALAVRAS_BLOQUEADAS_LIFESTYLE_SAUDE:
+            self.assertIn(download._normalizar_texto(termo), norm)
+
+        opt_out = download.combinar_palavras_bloqueadas_lifestyle(
+            {
+                "usar_bloqueios_padrao": False,
+                "palavras_bloqueadas_lifestyle": ["autocuidado", "AUTOCUIDADO"],
+            }
+        )
+        self.assertEqual([download._normalizar_texto(t) for t in opt_out], ["autocuidado"])
+
+    def test_monitorar_canais_aplica_filtro_condicional_lifestyle(self):
+        opts_recebidas = []
+
+        class _FakeYDL:
+            def __init__(self, opts):
+                opts_recebidas.append(opts)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def download(self, urls):
+                return 0
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            cfg = tmp / "canais.json"
+            cfg.write_text(
+                json.dumps([{"nome": "SENADO FEDERAL", "url": "https://www.youtube.com/@tvsenado/videos", "ativo": True}]),
+                encoding="utf-8",
+            )
+            with (
+                patch.object(download, "TEMP_DIR", tmp),
+                patch.object(download, "ARCHIVE_FILE", tmp / "archive.txt"),
+                patch.object(download.yt_dlp, "YoutubeDL", side_effect=_FakeYDL),
+            ):
+                download.monitorar_canais(config_path=cfg, dry_run=True)
+
+        self.assertEqual(len(opts_recebidas), 1)
+        match_filter = opts_recebidas[0]["match_filter"]
+        self.assertIsNotNone(
+            match_filter({"title": "O autocuidado - você cuida da sua saúde?", "duration": 900}, incomplete=False)
+        )
+        self.assertIsNone(
+            match_filter({"title": "Senado aprova PL sobre autocuidado e atendimento no SUS", "duration": 900}, incomplete=False)
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

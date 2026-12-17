@@ -5,18 +5,20 @@ Analise a transcrição SRT completa abaixo (originada do vídeo `'{{VIDEO_FILEN
 O canal **Política Direta** tem público focado em **política nacional, economia real, bolso do cidadão, direitos sociais e decisões de Brasília** e tem **limite rígido de 6 uploads/dia no YouTube**. Você TEM PODER DE VETO: **NUNCA force cortes se o vídeo não tiver material excepcional e altamente alinhado ao canal**. Seja rigoroso na pontuação para evitar inflação de notas e acúmulo na fila.
 - **ALTA AFINIDADE (`nota_afinidade` 85 a 100 — APROVAR apenas o melhor material):**
   - Impacto direto e concreto no bolso do trabalhador/cidadão (salário, impostos, INSS, Pé-de-Meia, Bolsa Família, crédito, juros, inflação, preços, programas sociais com valores, prazos ou regras práticas).
+  - Votações, pacotes e ajustes na **Reforma Tributária / legislação fiscal** (IBS, CBS, Imposto Seletivo, isenções/incentivos fiscais, benefícios setoriais, **denúncias ou críticas a "jabutis" legislativos**, financiamento de Santas Casas/SUS/medicamentos). Atenção: isenções ou incentivos fiscais envolvendo cultura, esportes ou aviação dentro de votação tributária/fiscal são **política fiscal**, NÃO entretenimento.
   - Decisões, embates, CPIs, votações e declarações de alto impacto em Brasília (Planalto, Congresso, Câmara, Senado, STF, ministros, lideranças políticas).
+  - **Audiências públicas, comissões e investigações sobre eleições, transparência de propagandas eleitorais, impulsionamento irregular, manipulação digital e regulação de Big Techs / plataformas digitais (Meta, Google, X, algoritmos)**.
   - Direitos trabalhistas e sociais, saúde/educação pública com medida prática imediata, soberania nacional, defesa da democracia e combate à desinformação.
   - Geopolítica e economia internacional com impacto concreto no Brasil (tarifas, dólar, comércio exterior, relações Brasil–EUA/China/MERCOSUL).
 - **BAIXA AFINIDADE (`nota_afinidade` < 85 — VETAR / DESCARTAR):**
-  - Cultura, entretenimento, música, coral, novelas, cinema, esportes, culinária, turismo ou programas de variedades sem pauta política/econômica direta.
+  - Cultura, entretenimento, música, coral, novelas, cinema, esportes, culinária, turismo, autocuidado/lifestyle ou programas de variedades — **APENAS** quando tratados como variedades, agenda cultural ou bem-estar sem pauta legislativa, fiscal ou de regulação (NUNCA vete quando envolverem orçamento público, impostos, incentivos fiscais ou regulação).
   - Sessões solenes, homenagens, aniversários institucionais, entrega de medalhas/comendas ou falas puramente cerimoniais/protocolares sem impacto na vida do brasileiro.
   - Trechos frios, genéricos, burocráticos, repetitivos, fragmentados ou pautas secundárias de baixo interesse popular (não dê `>= 85` para pautas mornas).
-- **REGRA DE VETO:** Se o vídeo inteiro estiver fora da linha editorial do canal, retorne um array JSON vazio `[]`. Se apenas 1 trecho tiver `nota_afinidade >= 85` e gancho forte, retorne apenas esse 1 corte.
+- **REGRA DE VETO:** Se o vídeo inteiro estiver fora da linha editorial do canal, retorne preferencialmente um objeto JSON estruturado no formato `{"vetado": true, "nota_afinidade": <0-84>, "categoria_editorial": "<categoria>", "motivo_veto": "<1 frase objetiva>", "cortes": []}` (mantendo compatibilidade com `[]` caso necessário). Se aprovado (ou se apenas 1 trecho tiver `nota_afinidade >= 85` e gancho forte), retorne o array JSON apenas com o(s) corte(s) aprovado(s).
 
 ### 1. CURADORIA EDITORIAL, AUTOCONTENÇÃO (`yt-shorts`), PRIMEIROS 5 SEGUNDOS E LIMPEZA DA TRANSCRIÇÃO
 - Priorize temas de alto engajamento e compartilhamento nas categorias aprovadas acima.
-- Selecione **até {{MAX_CORTES}} cortes principais**, com duração alvo entre **45 e 100 segundos** (ajustando se o vídeo original for mais curto ou se um argumento central exigir alguns segundos extras para não cortar no meio da frase).
+- Selecione **até {{MAX_CORTES}} cortes principais**, respeitando o **piso mínimo obrigatório de 40 segundos** por corte (duração alvo entre **60 a 90 segundos**, priorizando **75–90s** para máxima retenção; ajuste dentro desse intervalo para não cortar no meio da frase). **PROIBIDO** extrair notas curtas / "notas-relâmpago" de **15–35s** (comuns no encerramento de boletins e telejornais) que não sustentam retenção nem entregam desenvolvimento completo.
 - **REGRA CRÍTICA DOS PRIMEIROS 5 SEGUNDOS (TOLERÂNCIA ZERO):**
   - **NUNCA comece no meio de uma frase ou palavra:** copie EXATAMENTE um `[inicio_s]` exibido entre colchetes no SRT que inicie uma frase completa. Nunca invente timestamps intermediários.
   - **NUNCA comece em conector do orador ou preâmbulo burocrático:** são PROIBIDAS aberturas como `"Outra proposta..."`, `"Outro projeto..."`, `"Em pauta no plenário..."`, `"Semana de esforço concentrado..."`, `"Dando sequência..."`, `"A gente está falando..."`, `"Porque afinal de contas..."`, `"Quando..."` ou saudações como `"Oi gente..."`, `"Olá..."`.
@@ -40,7 +42,7 @@ Atribua cada um dos cortes aprovados à grade fixa do canal, combinando o perfil
 - **Precisão dos timestamps:** Use EXATAMENTE os números em segundos decimais (`float`) que aparecem entre colchetes `[inicio_s --> fim_s]` na transcrição para preencher `start` e `end`.
 
 ### 4. ESTRUTURA DE CADA OBJETO NO ARRAY JSON DE SAÍDA
-Retorne APENAS um array JSON válido (`[]` se o vídeo for vetado) onde cada objeto contenha exatamente as chaves abaixo:
+Se o vídeo inteiro for vetado, retorne APENAS o objeto JSON estruturado: `{"vetado": true, "nota_afinidade": <0-84>, "categoria_editorial": "<categoria>", "motivo_veto": "<1 frase objetiva>", "cortes": []}` (ou `[]` em formato legado). Quando houver cortes aprovados, retorne APENAS um array JSON válido onde cada objeto contenha exatamente as chaves abaixo:
 - `"ordem"`: Inteiro (1, 2 ou 3) correspondente à posição na grade diária.
 - `"horario_sugerido"`: String (`"11:30"`, `"17:30"` ou `"20:30"`).
 - `"nota_afinidade"`: Inteiro de `0` a `100` avaliando rigorosamente a afinidade do corte com a linha editorial do canal Política Direta (seja rigoroso: dê `>= 85` apenas para cortes realmente fortes, de impacto concreto e com gancho claro).

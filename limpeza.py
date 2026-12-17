@@ -533,10 +533,66 @@ def executar_limpeza(
     return resultados
 
 
+def arquivar_brutos_legados(
+    tarefas: list[dict[str, Any]],
+    simular: bool = False,
+    atualizar_manifesto_fn: Optional[Callable[[dict[str, dict[str, Any]]], int]] = None,
+) -> dict[str, Any]:
+    """Arquiva Shorts brutos legados (renderizado pré-reelv3 sem YouTube) como expirado_timing."""
+    alvos = [
+        t
+        for t in tarefas
+        if (
+            t.get("tipo") != "longo"
+            and t.get("status") == manifesto.STATUS_RENDERIZADO
+            and not bool(t.get("editado_reelv3"))
+            and not t.get("youtube_video_id")
+        )
+    ]
+
+    updates: dict[str, dict[str, Any]] = {}
+    for t in alvos:
+        tid = t.get("id")
+        if tid:
+            updates[str(tid)] = {
+                "status": manifesto.STATUS_EXPIRADO,
+                "motivo_arquivamento": "backlog_bruto_pre_reelv3",
+                "arquivado_em": manifesto.agora_iso(),
+            }
+
+    if not simular and updates:
+        fn = atualizar_manifesto_fn or manifesto.atualizar_campos
+        fn(updates)
+
+    modo = "DRY-RUN / SIMULAÇÃO" if simular else "EXECUÇÃO"
+    print(f"[limpeza] ({modo}) Arquivar brutos legados pré-reelv3: {len(alvos)} alvo(s).")
+    for t in alvos:
+        tid = t.get("id") or "-"
+        criado_em = t.get("criado_em") or "-"
+        title = t.get("title") or "-"
+        print(f"  - {tid} | {criado_em} | {title}")
+    print(
+        "[limpeza] Tarefas publicadas, agendadas (youtube_video_id), "
+        "longos, editadas via reelv3 e aguardando edição preservadas intactas."
+    )
+
+    return {
+        "arquivados": len(alvos),
+        "ids": [str(t.get("id")) for t in alvos if t.get("id")],
+        "simulado": simular,
+    }
+
+
 def main(argv: Optional[list[str]] = None) -> None:
     """Ponto de entrada CLI para limpeza automática de disco."""
     parser = argparse.ArgumentParser(description="Limpeza automática de disco do pipeline de cortes.")
-    parser.add_argument("--simular", action="store_true", help="Simula a limpeza sem remover arquivos.")
+    parser.add_argument(
+        "--simular",
+        "--dry-run",
+        dest="simular",
+        action="store_true",
+        help="Simula a limpeza sem remover arquivos.",
+    )
     parser.add_argument("--somente-originais", action="store_true", help="Limpa apenas vídeos originais em temp/.")
     parser.add_argument("--somente-cortes", action="store_true", help="Limpa apenas cortes prontos elegíveis.")
     parser.add_argument("--somente-temporarios", action="store_true", help="Limpa apenas sobras temporárias internas.")
@@ -547,7 +603,16 @@ def main(argv: Optional[list[str]] = None) -> None:
         help="Dias máximos aguardando publicação no Kwai antes de expirar.",
     )
     parser.add_argument("--ignorar-lock", action="store_true", help="Ignora lock ativo do pipeline YouTube.")
+    parser.add_argument(
+        "--arquivar-brutos-legados",
+        action="store_true",
+        help="Arquiva Shorts brutos renderizados pré-reelv3 sem publicação no YouTube.",
+    )
     args = parser.parse_args(argv)
+
+    if args.arquivar_brutos_legados:
+        arquivar_brutos_legados(manifesto.carregar(), simular=args.simular)
+        return
 
     executar_limpeza(
         simular=args.simular,

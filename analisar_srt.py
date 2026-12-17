@@ -35,6 +35,7 @@ ENV_FILE = BASE_DIR / ".env"
 HORARIOS_ESTRATEGICOS = ["11:30", "17:30", "20:30"]
 MODELO_PADRAO = "gemini-2.5-flash"
 NOTA_AFINIDADE_MINIMA = 85
+DURACAO_MINIMA_CORTE_SEG = 40.0
 PACKAGING_SCORE_MINIMO_REESCRITA = 80
 CATEGORIAS_EDITORIAIS_VALIDAS = {
     "UTILIDADE_PUBLICA",
@@ -217,6 +218,7 @@ def _refinar_abertura_cortes_fracos(
     segmentos: list[dict[str, Any]],
     modelo: Any,
     limiar: int = 80,
+    duracao_min: float = DURACAO_MINIMA_CORTE_SEG,
 ) -> None:
     """
     Ajusta o timestamp `start` via Gemini (em lote único) para cortes aprovados
@@ -239,7 +241,7 @@ def _refinar_abertura_cortes_fracos(
         janela_segs = [
             s for s in segmentos
             if s["start"] >= max(0.0, c["start"] - 10.0)
-            and s["start"] <= (c["end"] - 38.0)
+            and s["start"] <= (c["end"] - duracao_min)
         ]
         if len(janela_segs) < 2:
             continue
@@ -270,7 +272,7 @@ def _refinar_abertura_cortes_fracos(
         "da lista `segmentos_srt_candidatos` de modo que:\n"
         "1. O corte comece numa frase completa, SEM conectores ('Outra proposta...', 'Semana de esforço...', 'Porque...') e SEM saudações ('Oi gente...').\n"
         "2. O tema/impacto do 'title' apareça logo nos primeiros 5 segundos.\n"
-        "3. A duração restante (end_atual - novo_start) seja >= 40 segundos.\n"
+        f"3. A duração restante (end_atual - novo_start) seja >= {duracao_min:.0f} segundos.\n"
         "Retorne APENAS um array JSON com objetos {\"indice\": int, \"start\": float}.\n\n"
         f"ITENS:\n{json.dumps(itens_prompt, ensure_ascii=False, indent=2)}"
     )
@@ -299,9 +301,9 @@ def _refinar_abertura_cortes_fracos(
                 continue
 
             novo_start, novo_end, _ = otimizador_youtube_ptbr.ajustar_limites_para_srt(
-                novo_start_raw, c["end"], segmentos, duracao_min=38.0
+                novo_start_raw, c["end"], segmentos, duracao_min=duracao_min
             )
-            if (novo_end - novo_start) < 38.0:
+            if (novo_end - novo_start) < duracao_min:
                 continue
             aval_nova = otimizador_youtube_ptbr.validar_abertura_corte_srt(
                 novo_start, c.get("title", ""), segmentos
@@ -447,6 +449,8 @@ def analisar_srt_com_gemini(
     max_cortes: int = 3,
     modelo_nome: str = MODELO_PADRAO,
     min_afinidade: int = NOTA_AFINIDADE_MINIMA,
+    min_duracao: float = DURACAO_MINIMA_CORTE_SEG,
+    info_veto: Optional[dict[str, Any]] = None,
 ) -> list[dict[str, Any]]:
     """
     Envia a transcrição SRT anotada ao Gemini aplicando integralmente
@@ -479,8 +483,18 @@ def analisar_srt_com_gemini(
         texto_json = re.sub(r"\s*```$", "", texto_json)
 
     dados = json.loads(texto_json)
-    if isinstance(dados, dict) and "cortes" in dados:
-        dados = dados["cortes"]
+    if isinstance(dados, dict):
+        if info_veto is not None:
+            info_veto.clear()
+            info_veto.update({
+                "vetado": bool(dados.get("vetado", False)),
+                "nota_afinidade": dados.get("nota_afinidade"),
+                "categoria_editorial": dados.get("categoria_editorial"),
+                "motivo_veto": dados.get("motivo_veto") or dados.get("justificativa_afinidade"),
+            })
+        if "cortes" in dados or bool(dados.get("vetado")):
+            cortes_raw = dados.get("cortes", [])
+            dados = [] if cortes_raw is None else cortes_raw
 
     if not isinstance(dados, list):
         raise ValueError(f"Resposta inesperada da API para '{srt_path.name}'.")
@@ -502,8 +516,9 @@ def analisar_srt_com_gemini(
             continue
 
         start_val, end_val, _ = otimizador_youtube_ptbr.ajustar_limites_para_srt(
-            start_raw, end_raw, segmentos, duracao_min=38.0
+            start_raw, end_raw, segmentos, duracao_min=min_duracao
         )
+        duracao_seg = round(end_val - start_val, 3)
 
         horario_padrao = HORARIOS_ESTRATEGICOS[(idx - 1) % len(HORARIOS_ESTRATEGICOS)]
         horario = str(item.get("horario_sugerido") or horario_padrao).strip()
@@ -521,6 +536,13 @@ def analisar_srt_com_gemini(
 
         justificativa = str(item.get("justificativa_afinidade", "")).strip()
         aprovado = nota_afin >= min_afinidade and categoria != "FORA_DO_NICHO"
+        if duracao_seg < min_duracao:
+            aprovado = False
+            motivo_dur = (
+                f"Duração insuficiente ({duracao_seg:.1f}s < mínimo de {min_duracao:.0f}s) "
+                "— nota-relâmpago sem sustentação de retenção."
+            )
+            justificativa = f"{motivo_dur} {justificativa}".strip() if justificativa else motivo_dur
         title_str = str(item.get("title", "")).strip()
         texto_pub_str = str(item.get("texto_publicacao", "")).strip()
 
@@ -569,7 +591,9 @@ def analisar_srt_com_gemini(
         })
 
     if cortes_normalizados:
-        _refinar_abertura_cortes_fracos(cortes_normalizados, segmentos, modelo)
+        _refinar_abertura_cortes_fracos(
+            cortes_normalizados, segmentos, modelo, duracao_min=min_duracao
+        )
         _refinar_packaging_cortes_baixos(
             cortes_normalizados, modelo, ano_referencia=ano_referencia
         )
@@ -587,31 +611,34 @@ def analisar_srt_com_gemini(
     return cortes_normalizados
 
 
-def atualizar_veto_editorial_video(
-    video_path: str,
+def resumir_veto_editorial(
     cortes_gerados: list[dict[str, Any]],
+    info_veto: Optional[dict[str, Any]] = None,
     min_afinidade: int = NOTA_AFINIDADE_MINIMA,
-) -> bool:
-    """
-    Sincroniza temp/videos_vetados.json após a análise editorial de um vídeo.
-    Retorna True se o vídeo ficou integralmente vetado (0 cortes aprovados).
-    """
+) -> dict[str, Any]:
+    """Consolida nota, categoria e motivo de veto editorial de um vídeo."""
     if not cortes_gerados:
-        manifesto.registrar_video_vetado(
-            video_path,
-            motivo="Vídeo vetado integralmente pela curadoria editorial (sem afinidade com o canal Política Direta).",
-            origem="analisar_srt",
-            nota_afinidade=0,
-            categoria_editorial="FORA_DO_NICHO",
+        info = info_veto or {}
+        nota_raw = info.get("nota_afinidade", 0)
+        try:
+            nota = max(0, min(100, int(round(float(nota_raw))))) if nota_raw is not None else 0
+        except (TypeError, ValueError):
+            nota = 0
+        categoria = str(info.get("categoria_editorial") or "FORA_DO_NICHO").strip().upper()
+        if categoria not in CATEGORIAS_EDITORIAIS_VALIDAS:
+            categoria = "FORA_DO_NICHO"
+        motivo = (
+            str(info.get("motivo_veto") or info.get("justificativa_afinidade") or "").strip()
+            or "Vídeo vetado integralmente pela curadoria editorial (sem afinidade com o canal Política Direta)."
         )
-        return True
-
-    aprovados = [c for c in cortes_gerados if c.get("status") == manifesto.STATUS_PENDENTE]
-    if aprovados:
-        manifesto.remover_video_vetado(video_path)
-        return False
+        return {
+            "nota_afinidade": nota,
+            "categoria_editorial": categoria,
+            "motivo": motivo,
+        }
 
     maior_nota = max((int(c.get("nota_afinidade", 0)) for c in cortes_gerados), default=0)
+    maior_nota = max(0, min(100, maior_nota))
     categorias = {
         str(c.get("categoria_editorial") or "").strip().upper()
         for c in cortes_gerados
@@ -620,18 +647,60 @@ def atualizar_veto_editorial_video(
     categoria = (
         "FORA_DO_NICHO"
         if categorias == {"FORA_DO_NICHO"}
-        else str(cortes_gerados[0].get("categoria_editorial") or "FORA_DO_NICHO")
+        else str(cortes_gerados[0].get("categoria_editorial") or "FORA_DO_NICHO").strip().upper()
     )
-    justificativa = (
-        str(cortes_gerados[0].get("justificativa_afinidade") or "").strip()
-        or f"Todos os cortes ficaram abaixo da afinidade mínima editorial ({min_afinidade}/100)."
+    if categoria not in CATEGORIAS_EDITORIAIS_VALIDAS:
+        categoria = "FORA_DO_NICHO"
+    justificativa = next(
+        (
+            str(c.get("justificativa_afinidade") or "").strip()
+            for c in cortes_gerados
+            if str(c.get("justificativa_afinidade") or "").strip()
+        ),
+        "",
+    ) or f"Todos os cortes ficaram abaixo da afinidade mínima editorial ({min_afinidade}/100)."
+    return {
+        "nota_afinidade": maior_nota,
+        "categoria_editorial": categoria,
+        "motivo": justificativa,
+    }
+
+
+def atualizar_veto_editorial_video(
+    video_path: str,
+    cortes_gerados: list[dict[str, Any]],
+    min_afinidade: int = NOTA_AFINIDADE_MINIMA,
+    info_veto: Optional[dict[str, Any]] = None,
+) -> bool:
+    """
+    Sincroniza temp/videos_vetados.json após a análise editorial de um vídeo.
+    Retorna True se o vídeo ficou integralmente vetado (0 cortes aprovados).
+    """
+    if not cortes_gerados:
+        resumo = resumir_veto_editorial([], info_veto=info_veto, min_afinidade=min_afinidade)
+        manifesto.registrar_video_vetado(
+            video_path,
+            motivo=resumo["motivo"],
+            origem="analisar_srt",
+            nota_afinidade=resumo["nota_afinidade"],
+            categoria_editorial=resumo["categoria_editorial"],
+        )
+        return True
+
+    aprovados = [c for c in cortes_gerados if c.get("status") == manifesto.STATUS_PENDENTE]
+    if aprovados:
+        manifesto.remover_video_vetado(video_path)
+        return False
+
+    resumo = resumir_veto_editorial(
+        cortes_gerados, info_veto=info_veto, min_afinidade=min_afinidade
     )
     manifesto.registrar_video_vetado(
         video_path,
-        motivo=justificativa,
+        motivo=resumo["motivo"],
         origem="analisar_srt",
-        nota_afinidade=maior_nota,
-        categoria_editorial=categoria,
+        nota_afinidade=resumo["nota_afinidade"],
+        categoria_editorial=resumo["categoria_editorial"],
     )
     return True
 
@@ -817,6 +886,12 @@ def main() -> None:
         default=NOTA_AFINIDADE_MINIMA,
         help=f"Nota mínima de afinidade editorial (0-100) para aprovar um corte (padrão: {NOTA_AFINIDADE_MINIMA}).",
     )
+    parser.add_argument(
+        "--min-duracao",
+        type=float,
+        default=DURACAO_MINIMA_CORTE_SEG,
+        help=f"Duração mínima em segundos para aprovar um corte Short (padrão: {DURACAO_MINIMA_CORTE_SEG:.0f}s).",
+    )
 
     args = parser.parse_args()
     configurar_api_gemini()
@@ -859,12 +934,15 @@ def main() -> None:
 
     for srt_path in alvos:
         print(f"📄 Analisando: {srt_path.name} ...")
+        info_veto: dict[str, Any] = {}
         try:
             cortes_gerados = analisar_srt_com_gemini(
                 srt_path=srt_path,
                 max_cortes=args.max_cortes,
                 modelo_nome=args.modelo,
                 min_afinidade=args.min_afinidade,
+                min_duracao=args.min_duracao,
+                info_veto=info_veto,
             )
         except Exception as e:
             print(f" ❌ Erro ao analisar '{srt_path.name}': {e}\n")
@@ -873,8 +951,17 @@ def main() -> None:
         video_path = srt_path.with_suffix(".mp4").name
 
         if not cortes_gerados:
-            print(f" 🚫 Vídeo vetado pela curadoria editorial (sem afinidade com o canal Política Direta).\n")
-            atualizar_veto_editorial_video(video_path, [], min_afinidade=args.min_afinidade)
+            resumo_veto = resumir_veto_editorial(
+                [], info_veto=info_veto, min_afinidade=args.min_afinidade
+            )
+            print(
+                f" 🚫 Vídeo vetado pela curadoria editorial "
+                f"(afinidade {resumo_veto['nota_afinidade']}/100 | {resumo_veto['categoria_editorial']}): "
+                f"{resumo_veto['motivo']}\n"
+            )
+            atualizar_veto_editorial_video(
+                video_path, [], min_afinidade=args.min_afinidade, info_veto=info_veto
+            )
             registrar_srt_analisado(srt_path.name)
             videos_vetados += 1
             continue
@@ -885,11 +972,21 @@ def main() -> None:
         # Salva a cada vídeo: se uma análise posterior falhar, nada se perde.
         manifesto.salvar(tarefas)
         vetado_total = atualizar_veto_editorial_video(
-            video_path, cortes_gerados, min_afinidade=args.min_afinidade
+            video_path,
+            cortes_gerados,
+            min_afinidade=args.min_afinidade,
+            info_veto=info_veto,
         )
         if vetado_total:
             videos_vetados += 1
-            print(" 🛡️  Todos os cortes ficaram abaixo da régua editorial; vídeo registrado em videos_vetados.json.")
+            resumo_veto = resumir_veto_editorial(
+                cortes_gerados, info_veto=info_veto, min_afinidade=args.min_afinidade
+            )
+            print(
+                f" 🛡️  Todos os cortes ficaram abaixo da régua editorial "
+                f"(afinidade {resumo_veto['nota_afinidade']}/100 | {resumo_veto['categoria_editorial']}): "
+                f"{resumo_veto['motivo']} — vídeo registrado em videos_vetados.json."
+            )
 
         if sobrescritas:
             print(
@@ -904,7 +1001,7 @@ def main() -> None:
             just = t.get("justificativa_afinidade", "")
             if t["status"] == manifesto.STATUS_DESCARTADO:
                 print(
-                    f"   🚫 Descartado {t['id']} (afinidade {afin}/100 | {cat}): {t['title']}\n"
+                    f"   🚫 Descartado {t['id']} ({duracao}s | afinidade {afin}/100 | {cat}): {t['title']}\n"
                     f"      💬 Motivo: {just or 'Abaixo do corte editorial mínimo'}"
                 )
                 cortes_descartados += 1
