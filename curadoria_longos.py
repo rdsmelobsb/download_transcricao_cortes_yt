@@ -35,6 +35,7 @@ HISTORICO_SRT_FILE = BASE_DIR / "historico_srt_analisados.txt"
 DEMANDA_FILE = TEMP_DIR / "demanda_longos.json"
 MODELO_GEMINI_PADRAO = "gemini-2.5-flash"
 NOTA_AFINIDADE_MINIMA = 85
+DURACAO_MINIMA_LONGO_SEG = 600
 CATEGORIAS_EDITORIAIS_VALIDAS = {
     "UTILIDADE_PUBLICA",
     "ECONOMIA_BOLSO",
@@ -340,6 +341,7 @@ def curar_e_renderizar_longo(
 
     tarefas = manifesto.carregar()
     vetados = manifesto.carregar_videos_vetados()
+    inelegiveis = manifesto.carregar_longos_inelegiveis()
     analisados_srt = _carregar_historico_srt()
     videos_com_longo = {
         manifesto.chave_video(str(t.get("video_path") or ""))
@@ -364,6 +366,7 @@ def curar_e_renderizar_longo(
 
     candidatos: list[Path] = []
     pulados_vetados = 0
+    pulados_duracao = 0
     demanda_por_chave: dict[str, dict[str, Any]] = {}
     if DEMANDA_FILE.exists():
         try:
@@ -374,6 +377,13 @@ def curar_e_renderizar_longo(
             pass
     for p in candidatos_sem_longo:
         chave = manifesto.chave_video(p.name)
+        if chave in inelegiveis:
+            pulados_duracao += 1
+            print(
+                f"⏭️ Pulando '{p.name}': marcado como inelegível por duração curta "
+                f"({inelegiveis[chave].get('duracao_seg', '?')}s < {DURACAO_MINIMA_LONGO_SEG}s)."
+            )
+            continue
         if chave in vetados:
             pulados_vetados += 1
             motivo_veto = vetados[chave].get("motivo") or "vetado anteriormente"
@@ -426,18 +436,25 @@ def curar_e_renderizar_longo(
     client = genai.Client(api_key=api_key)
     gerados = 0
     avaliados = 0
-    pulados_duracao = 0
     vetados_editorial = 0
     for video_path in candidatos:
         if gerados >= limite:
             break
         dur_total = _duracao_video_segundos(video_path)
-        if dur_total < 600:  # Precisa de pelo menos 10 min para gerar um longo de 8-15 min
+        if dur_total < DURACAO_MINIMA_LONGO_SEG:  # Precisa de pelo menos 10 min para gerar um longo de 8-15 min
             pulados_duracao += 1
             print(
                 f"⏭️  Pulando '{video_path.name}': duração ({int(dur_total)}s / {dur_total/60:.1f} min) "
                 "inferior ao mínimo de 10 min (600s)."
             )
+            if not simular and dur_total > 0:
+                manifesto.registrar_longo_inelegivel(
+                    video_path.name,
+                    duracao_seg=dur_total,
+                    motivo=manifesto.STATUS_LONGO_INELEGIVEL_CURTO,
+                    origem="curadoria_longos",
+                    duracao_minima_seg=DURACAO_MINIMA_LONGO_SEG,
+                )
             continue
 
         avaliados += 1

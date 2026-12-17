@@ -26,6 +26,7 @@ import yt_dlp
 from googleapiclient.errors import HttpError
 
 import manifesto
+from curadoria_longos import DURACAO_MINIMA_LONGO_SEG
 
 BASE_DIR = Path(__file__).resolve().parent
 TEMP_DIR = BASE_DIR / "temp"
@@ -264,6 +265,7 @@ def calcular_demanda_longos(
     tarefas: list[dict[str, Any]],
     agora: Optional[datetime] = None,
     top_n: int = 5,
+    inelegiveis: Optional[dict[str, Any]] = None,
 ) -> list[dict[str, Any]]:
     """
     Agrupa Shorts quentes que ainda NAO possuem longo relacionado por chave_video,
@@ -275,12 +277,15 @@ def calcular_demanda_longos(
         for t in tarefas
         if t.get("tipo") == "longo" and t.get("video_path")
     }
+    mapa_inelegiveis = (
+        inelegiveis if inelegiveis is not None else manifesto.carregar_longos_inelegiveis()
+    )
 
     agrupado: dict[str, dict[str, Any]] = {}
     for s in shorts_quentes:
         vp = str(s.get("video_path") or "")
         chave = manifesto.chave_video(vp)
-        if not chave or chave in chaves_com_longo:
+        if not chave or chave in chaves_com_longo or chave in mapa_inelegiveis:
             continue
         views = int((s.get("metricas_yt") or {}).get("views") or 0)
         if chave not in agrupado:
@@ -303,7 +308,11 @@ def calcular_demanda_longos(
     return ranking[:top_n]
 
 
-def resgatar_fonte(video_path_nome: str, simular: bool = False) -> Optional[Path]:
+def resgatar_fonte(
+    video_path_nome: str,
+    simular: bool = False,
+    duracao_min_seg: int = DURACAO_MINIMA_LONGO_SEG,
+) -> Optional[Path]:
     """
     Re-baixa via yt-dlp o video original para temp/<stem>.mp4 quando o .srt ainda
     existe em temp/, permitindo gerar o video longo de um tema que viralizou.
@@ -312,6 +321,14 @@ def resgatar_fonte(video_path_nome: str, simular: bool = False) -> Optional[Path
     if not m:
         return None
     yt_id = m.group(1)
+    inelegiveis = manifesto.carregar_longos_inelegiveis()
+    if yt_id in inelegiveis:
+        print(
+            f"⏭️  Resgate ignorado para '{Path(video_path_nome).name}' (ID {yt_id}): "
+            f"marcado como inelegível ({inelegiveis[yt_id].get('duracao_seg', '?')}s < {duracao_min_seg}s)."
+        )
+        return None
+
     destino = TEMP_DIR / Path(video_path_nome).name
     srt_path = destino.with_suffix(".srt")
     if destino.exists():
@@ -319,7 +336,10 @@ def resgatar_fonte(video_path_nome: str, simular: bool = False) -> Optional[Path
     if not srt_path.exists():
         return None
     if simular:
-        print(f"🧪 [SIMULAÇÃO] Resgataria fonte '{destino.name}' via yt-dlp (ID {yt_id}).")
+        print(
+            f"🧪 [SIMULAÇÃO] Validaria metadados (duração >= {duracao_min_seg}s) e "
+            f"resgataria fonte '{destino.name}' via yt-dlp (ID {yt_id})."
+        )
         return destino
 
     url = f"https://www.youtube.com/watch?v={yt_id}"
@@ -344,8 +364,24 @@ def resgatar_fonte(video_path_nome: str, simular: bool = False) -> Optional[Path
         ydl_opts["cookiefile"] = str(cookies)
         print("-> Usando cookies de autenticação em: cookies.txt")
 
-    print(f"📥 Resgatando vídeo fonte '{destino.name}' via yt-dlp...")
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(url, download=False)
+        duracao = (info or {}).get("duration") if isinstance(info, dict) else None
+        if duracao is not None and float(duracao) < duracao_min_seg:
+            print(
+                f"⏭️  Resgate cancelado para '{destino.name}' (ID {yt_id}): "
+                f"duração {int(round(float(duracao)))}s < mínimo {duracao_min_seg}s. "
+                "Marcando como inelegível."
+            )
+            manifesto.registrar_longo_inelegivel(
+                destino.name,
+                duracao_seg=float(duracao),
+                motivo=manifesto.STATUS_LONGO_INELEGIVEL_CURTO,
+                origem="ponte_shorts_longos",
+                duracao_minima_seg=duracao_min_seg,
+            )
+            return None
+        print(f"📥 Resgatando vídeo fonte '{destino.name}' via yt-dlp...")
         ydl.download([url])
     return destino if destino.exists() else None
 
@@ -542,8 +578,18 @@ def executar_radar(simular: bool = False, resgatar: bool = True) -> list[dict[st
         for item in demanda:
             vp = item["video_path"]
             if not (TEMP_DIR / Path(vp).name).exists() and (TEMP_DIR / Path(vp).name).with_suffix(".srt").exists():
-                resgatar_fonte(vp, simular=simular)
-                break
+                if resgatar_fonte(vp, simular=simular):
+                    break
+        if not simular:
+            inelegiveis_apos = manifesto.carregar_longos_inelegiveis()
+            demanda_filtrada = [
+                item for item in demanda
+                if item.get("chave_video") not in inelegiveis_apos
+            ]
+            if len(demanda_filtrada) != len(demanda):
+                demanda = demanda_filtrada
+                DEMANDA_FILE.parent.mkdir(parents=True, exist_ok=True)
+                DEMANDA_FILE.write_text(json.dumps(demanda, indent=2, ensure_ascii=False), encoding="utf-8")
     return demanda
 
 

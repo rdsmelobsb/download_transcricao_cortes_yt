@@ -35,6 +35,7 @@ CORTES_EDITADOS_DIR = TEMP_DIR / "cortes_editados"
 MANIFESTO_FILE = TEMP_DIR / "tarefas_corte.json"
 MANIFESTO_LEGADO_FILE = TEMP_DIR / "tarefas_corte.legacy.json"
 VIDEOS_VETADOS_FILE = TEMP_DIR / "videos_vetados.json"
+LONGOS_INELEGIVEIS_FILE = TEMP_DIR / "longos_inelegiveis.json"
 
 STATUS_PENDENTE = "pendente"
 STATUS_AGUARDANDO_EDICAO = "aguardando_edicao"
@@ -43,6 +44,7 @@ STATUS_RENDERIZADO = "renderizado"
 STATUS_PUBLICADO = "publicado"
 STATUS_DESCARTADO = "descartado_afinidade"
 STATUS_EXPIRADO = "expirado_timing"
+STATUS_LONGO_INELEGIVEL_CURTO = "inelegivel_curto"
 
 # Nomes gerados pelo download.py: <YYYYMMDD>_<video_id_11_chars>_<titulo>.mp4
 _PADRAO_ID_YOUTUBE = re.compile(r"^\d{8}_([A-Za-z0-9_-]{11})_")
@@ -217,13 +219,7 @@ def carregar() -> list[dict[str, Any]]:
     return dados
 
 
-def _resolver_arquivo_vetados(vetados_file: Optional[Path]) -> Path:
-    return vetados_file if vetados_file is not None else VIDEOS_VETADOS_FILE
-
-
-def carregar_videos_vetados(vetados_file: Optional[Path] = None) -> dict[str, dict[str, Any]]:
-    """Carrega o registro de vídeos vetados pela curadoria editorial."""
-    alvo = _resolver_arquivo_vetados(vetados_file)
+def _carregar_mapa_json(alvo: Path, mensagem_erro_tipo: str) -> dict[str, dict[str, Any]]:
     if not alvo.exists():
         return {}
     conteudo = alvo.read_text(encoding="utf-8").strip()
@@ -231,8 +227,30 @@ def carregar_videos_vetados(vetados_file: Optional[Path] = None) -> dict[str, di
         return {}
     dados = json.loads(conteudo)
     if not isinstance(dados, dict):
-        raise ValueError(f"'{alvo.name}' deve conter um objeto JSON mapeando video_id -> veto.")
+        raise ValueError(mensagem_erro_tipo.format(nome=alvo.name))
     return dados
+
+
+def _salvar_mapa_json(alvo: Path, dados: dict[str, dict[str, Any]]) -> None:
+    alvo.parent.mkdir(parents=True, exist_ok=True)
+    tmp = alvo.with_suffix(".json.tmp")
+    tmp.write_text(
+        json.dumps(dados, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    os.replace(tmp, alvo)
+
+
+def _resolver_arquivo_vetados(vetados_file: Optional[Path]) -> Path:
+    return vetados_file if vetados_file is not None else VIDEOS_VETADOS_FILE
+
+
+def carregar_videos_vetados(vetados_file: Optional[Path] = None) -> dict[str, dict[str, Any]]:
+    """Carrega o registro de vídeos vetados pela curadoria editorial."""
+    return _carregar_mapa_json(
+        _resolver_arquivo_vetados(vetados_file),
+        "'{nome}' deve conter um objeto JSON mapeando video_id -> veto.",
+    )
 
 
 def salvar_videos_vetados(
@@ -240,14 +258,7 @@ def salvar_videos_vetados(
     vetados_file: Optional[Path] = None,
 ) -> None:
     """Grava o registro de vídeos vetados de forma atômica em UTF-8."""
-    alvo = _resolver_arquivo_vetados(vetados_file)
-    alvo.parent.mkdir(parents=True, exist_ok=True)
-    tmp = alvo.with_suffix(".json.tmp")
-    tmp.write_text(
-        json.dumps(vetados, indent=2, ensure_ascii=False),
-        encoding="utf-8",
-    )
-    os.replace(tmp, alvo)
+    _salvar_mapa_json(_resolver_arquivo_vetados(vetados_file), vetados)
 
 
 def registrar_video_vetado(
@@ -294,6 +305,59 @@ def video_esta_vetado(
     chave = chave_video(video_path)
     vetados = carregar_videos_vetados(vetados_file=vetados_file)
     return vetados.get(chave)
+
+
+def _resolver_arquivo_inelegiveis(arquivo: Optional[Path]) -> Path:
+    return arquivo if arquivo is not None else LONGOS_INELEGIVEIS_FILE
+
+
+def carregar_longos_inelegiveis(arquivo: Optional[Path] = None) -> dict[str, dict[str, Any]]:
+    """Carrega o registro de vídeos inelegíveis para produção de longo (ex.: duração curta)."""
+    return _carregar_mapa_json(
+        _resolver_arquivo_inelegiveis(arquivo),
+        "'{nome}' deve conter um objeto JSON mapeando video_id -> inelegível.",
+    )
+
+
+def salvar_longos_inelegiveis(
+    dados: dict[str, dict[str, Any]],
+    arquivo: Optional[Path] = None,
+) -> None:
+    """Grava o registro de vídeos inelegíveis de forma atômica em UTF-8."""
+    _salvar_mapa_json(_resolver_arquivo_inelegiveis(arquivo), dados)
+
+
+def registrar_longo_inelegivel(
+    video_path: str,
+    duracao_seg: float,
+    motivo: str = STATUS_LONGO_INELEGIVEL_CURTO,
+    origem: str = "ponte_shorts_longos",
+    duracao_minima_seg: Optional[int] = None,
+    arquivo: Optional[Path] = None,
+) -> dict[str, Any]:
+    """Registra (ou atualiza) um vídeo inelegível para longo usando sua chave estável."""
+    chave = chave_video(video_path)
+    dados = carregar_longos_inelegiveis(arquivo=arquivo)
+    registro: dict[str, Any] = {
+        "video_id": chave,
+        "video_path": Path(video_path).name,
+        "status": motivo,
+        "duracao_seg": int(round(duracao_seg)),
+        "duracao_minima_seg": duracao_minima_seg,
+        "origem": origem,
+        "registrado_em": agora_iso(),
+    }
+    dados[chave] = registro
+    salvar_longos_inelegiveis(dados, arquivo=arquivo)
+    return registro
+
+
+def longo_esta_inelegivel(
+    video_path: str,
+    arquivo: Optional[Path] = None,
+) -> Optional[dict[str, Any]]:
+    """Retorna os metadados de inelegibilidade do vídeo, ou None."""
+    return carregar_longos_inelegiveis(arquivo=arquivo).get(chave_video(video_path))
 
 
 # =====================================================================

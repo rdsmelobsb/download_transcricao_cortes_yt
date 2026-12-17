@@ -32,6 +32,7 @@ def _workspace_isolado():
         manifesto_file = temp_dir / "tarefas_corte.json"
         manifesto_legado = temp_dir / "tarefas_corte.legacy.json"
         vetados_file = temp_dir / "videos_vetados.json"
+        inelegiveis_file = temp_dir / "longos_inelegiveis.json"
         hist_file = base / "historico_srt_analisados.txt"
         demanda_file = temp_dir / "demanda_longos.json"
         playlists_file = temp_dir / "playlists_categorias.json"
@@ -48,6 +49,7 @@ def _workspace_isolado():
             MANIFESTO_FILE=manifesto_file,
             MANIFESTO_LEGADO_FILE=manifesto_legado,
             VIDEOS_VETADOS_FILE=vetados_file,
+            LONGOS_INELEGIVEIS_FILE=inelegiveis_file,
         ), patch.multiple(
             cortes,
             BASE_DIR=base,
@@ -797,6 +799,9 @@ class TestPonteShortsLongosResgatarFonte(unittest.TestCase):
 
                 def __exit__(self, exc_type, exc_val, exc_tb):
                     return False
+
+                def extract_info(self, url, download=False):
+                    return {"duration": 900}
 
                 def download(self, urls):
                     (ws["temp_dir"] / video_nome).write_bytes(b"resgatado")

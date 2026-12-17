@@ -142,6 +142,7 @@ class TestCuradoriaLongosOtimizacao(unittest.TestCase):
                 patch.object(curadoria_longos.manifesto, "carregar", return_value=[]),
                 patch.object(curadoria_longos.manifesto, "salvar", side_effect=lambda x: salvos.append(list(x))),
                 patch.object(curadoria_longos.manifesto, "VIDEOS_VETADOS_FILE", vetados_file),
+                patch.object(curadoria_longos.manifesto, "LONGOS_INELEGIVEIS_FILE", tmp / "longos_inelegiveis.json"),
                 patch.object(curadoria_longos.genai, "Client", return_value=fake_client),
                 patch.object(
                     curadoria_longos.render_longo,
@@ -195,6 +196,7 @@ class TestCuradoriaLongosOtimizacao(unittest.TestCase):
                 patch.object(curadoria_longos, "HISTORICO_SRT_FILE", tmp / "historico_srt_analisados.txt"),
                 patch.object(curadoria_longos.manifesto, "carregar", return_value=[]),
                 patch.object(curadoria_longos.manifesto, "VIDEOS_VETADOS_FILE", tmp / "videos_vetados.json"),
+                patch.object(curadoria_longos.manifesto, "LONGOS_INELEGIVEIS_FILE", tmp / "longos_inelegiveis.json"),
                 patch.dict(os.environ, {"GEMINI_API_KEY": "fake-key"}),
             ):
                 gerados = curadoria_longos.curar_e_renderizar_longo(limite=1, simular=True)
@@ -214,6 +216,7 @@ class TestCuradoriaLongosOtimizacao(unittest.TestCase):
                 patch.object(curadoria_longos, "_duracao_video_segundos", return_value=240.0),
                 patch.object(curadoria_longos.manifesto, "carregar", return_value=[]),
                 patch.object(curadoria_longos.manifesto, "VIDEOS_VETADOS_FILE", tmp / "videos_vetados.json"),
+                patch.object(curadoria_longos.manifesto, "LONGOS_INELEGIVEIS_FILE", tmp / "longos_inelegiveis.json"),
                 patch.dict(os.environ, {"GEMINI_API_KEY": "fake-key"}),
             ):
                 gerados = curadoria_longos.curar_e_renderizar_longo(limite=1, simular=True)
@@ -250,6 +253,7 @@ class TestCuradoriaLongosOtimizacao(unittest.TestCase):
                 patch.object(curadoria_longos, "HISTORICO_SRT_FILE", tmp / "historico_srt_analisados.txt"),
                 patch.object(curadoria_longos.manifesto, "carregar", return_value=[]),
                 patch.object(curadoria_longos.manifesto, "VIDEOS_VETADOS_FILE", vetados_file),
+                patch.object(curadoria_longos.manifesto, "LONGOS_INELEGIVEIS_FILE", tmp / "longos_inelegiveis.json"),
                 patch.object(curadoria_longos, "_duracao_video_segundos", side_effect=AssertionError("Não deveria medir duração")),
                 patch.object(curadoria_longos.genai, "Client", side_effect=AssertionError("Não deveria chamar Gemini")),
                 patch.dict(os.environ, {"GEMINI_API_KEY": "fake-key"}),
@@ -282,6 +286,7 @@ class TestCuradoriaLongosOtimizacao(unittest.TestCase):
                 patch.object(curadoria_longos, "HISTORICO_SRT_FILE", tmp / "historico_srt_analisados.txt"),
                 patch.object(curadoria_longos.manifesto, "carregar", return_value=tarefas_manifesto),
                 patch.object(curadoria_longos.manifesto, "VIDEOS_VETADOS_FILE", tmp / "videos_vetados.json"),
+                patch.object(curadoria_longos.manifesto, "LONGOS_INELEGIVEIS_FILE", tmp / "longos_inelegiveis.json"),
                 patch.object(curadoria_longos, "_duracao_video_segundos", side_effect=AssertionError("Não deveria medir duração")),
                 patch.object(curadoria_longos.genai, "Client", side_effect=AssertionError("Não deveria chamar Gemini")),
                 patch.dict(os.environ, {"GEMINI_API_KEY": "fake-key"}),
@@ -361,6 +366,7 @@ class TestCuradoriaLongosOtimizacao(unittest.TestCase):
                         patch.object(curadoria_longos.manifesto, "carregar", return_value=[]),
                         patch.object(curadoria_longos.manifesto, "salvar", side_effect=lambda x: salvos.append(list(x))),
                         patch.object(curadoria_longos.manifesto, "VIDEOS_VETADOS_FILE", vetados_file),
+                        patch.object(curadoria_longos.manifesto, "LONGOS_INELEGIVEIS_FILE", tmp / "longos_inelegiveis.json"),
                         patch.object(curadoria_longos.genai, "Client", return_value=fake_client),
                         patch.object(
                             curadoria_longos.render_longo,
@@ -406,6 +412,7 @@ class TestCuradoriaLongosOtimizacao(unittest.TestCase):
                 patch.object(curadoria_longos, "_duracao_video_segundos", return_value=1500.0),
                 patch.object(curadoria_longos.manifesto, "carregar", return_value=[]),
                 patch.object(curadoria_longos.manifesto, "VIDEOS_VETADOS_FILE", vetados_file),
+                patch.object(curadoria_longos.manifesto, "LONGOS_INELEGIVEIS_FILE", tmp / "longos_inelegiveis.json"),
                 patch.object(curadoria_longos.genai, "Client", return_value=fake_client),
                 patch.dict(os.environ, {"GEMINI_API_KEY": "fake-key"}),
             ):
@@ -435,6 +442,7 @@ class TestCuradoriaLongosOtimizacao(unittest.TestCase):
                 patch.object(curadoria_longos, "HISTORICO_SRT_FILE", hist_file),
                 patch.object(curadoria_longos.manifesto, "carregar", return_value=[]),
                 patch.object(curadoria_longos.manifesto, "VIDEOS_VETADOS_FILE", vetados_file),
+                patch.object(curadoria_longos.manifesto, "LONGOS_INELEGIVEIS_FILE", tmp / "longos_inelegiveis.json"),
                 patch.object(curadoria_longos, "_duracao_video_segundos", side_effect=AssertionError("Não deveria medir duração")),
                 patch.object(curadoria_longos.genai, "Client", side_effect=AssertionError("Não deveria chamar Gemini")),
                 patch.dict(os.environ, {"GEMINI_API_KEY": "fake-key"}),
@@ -523,6 +531,7 @@ class TestCuradoriaLongosOtimizacao(unittest.TestCase):
                 patch.object(curadoria_longos, "HISTORICO_SRT_FILE", tmp / "historico_srt_analisados.txt"),
                 patch.object(curadoria_longos.manifesto, "carregar", return_value=tarefas),
                 patch.object(curadoria_longos.manifesto, "VIDEOS_VETADOS_FILE", tmp / "videos_vetados.json"),
+                patch.object(curadoria_longos.manifesto, "LONGOS_INELEGIVEIS_FILE", tmp / "longos_inelegiveis.json"),
                 patch.object(curadoria_longos, "_duracao_video_segundos", side_effect=AssertionError("Não deveria medir duração")),
                 patch.object(curadoria_longos.genai, "Client", side_effect=AssertionError("Não deveria chamar Gemini")),
                 patch.dict(os.environ, {"GEMINI_API_KEY": "fake-key"}),
@@ -571,6 +580,62 @@ class TestCuradoriaLongosOtimizacao(unittest.TestCase):
             self.assertEqual(ini2, 5.0)
             self.assertIsNone(g_ini2)
             self.assertIsNone(g_fim2)
+
+    def test_curar_longo_persiste_inelegivel_curto_e_pula_ffprobe_na_proxima_execucao(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            vid = tmp / "20261205_CURt1234567_Video_curto.mp4"
+            srt = tmp / "20261205_CURt1234567_Video_curto.srt"
+            vid.write_bytes(b"0")
+            srt.write_text("1\n00:00:00,000 --> 00:00:05,000\nCurto.\n", encoding="utf-8")
+            inelegiveis_file = tmp / "longos_inelegiveis.json"
+            fake_client = SimpleNamespace(
+                models=SimpleNamespace(
+                    generate_content=lambda **kw: (_ for _ in ()).throw(
+                        AssertionError("Não deveria chamar Gemini")
+                    )
+                )
+            )
+
+            buf1 = io.StringIO()
+            with (
+                redirect_stdout(buf1),
+                patch.object(curadoria_longos, "TEMP_DIR", tmp),
+                patch.object(curadoria_longos, "HISTORICO_SRT_FILE", tmp / "historico_srt_analisados.txt"),
+                patch.object(curadoria_longos, "_duracao_video_segundos", return_value=169.0),
+                patch.object(curadoria_longos.manifesto, "carregar", return_value=[]),
+                patch.object(curadoria_longos.manifesto, "VIDEOS_VETADOS_FILE", tmp / "videos_vetados.json"),
+                patch.object(curadoria_longos.manifesto, "LONGOS_INELEGIVEIS_FILE", inelegiveis_file),
+                patch.object(curadoria_longos.genai, "Client", return_value=fake_client),
+                patch.dict(os.environ, {"GEMINI_API_KEY": "fake-key"}),
+            ):
+                gerados1 = curadoria_longos.curar_e_renderizar_longo(limite=1, simular=False)
+
+            self.assertEqual(gerados1, 0)
+            self.assertTrue(inelegiveis_file.exists())
+            dados = json.loads(inelegiveis_file.read_text(encoding="utf-8"))
+            self.assertIn("CURt1234567", dados)
+            self.assertEqual(dados["CURt1234567"]["status"], curadoria_longos.manifesto.STATUS_LONGO_INELEGIVEL_CURTO)
+            self.assertEqual(dados["CURt1234567"]["duracao_seg"], 169)
+            self.assertEqual(dados["CURt1234567"]["duracao_minima_seg"], curadoria_longos.DURACAO_MINIMA_LONGO_SEG)
+            self.assertEqual(dados["CURt1234567"]["origem"], "curadoria_longos")
+
+            buf2 = io.StringIO()
+            with (
+                redirect_stdout(buf2),
+                patch.object(curadoria_longos, "TEMP_DIR", tmp),
+                patch.object(curadoria_longos, "HISTORICO_SRT_FILE", tmp / "historico_srt_analisados.txt"),
+                patch.object(curadoria_longos, "_duracao_video_segundos", side_effect=AssertionError("Não deveria medir duração")),
+                patch.object(curadoria_longos.manifesto, "carregar", return_value=[]),
+                patch.object(curadoria_longos.manifesto, "VIDEOS_VETADOS_FILE", tmp / "videos_vetados.json"),
+                patch.object(curadoria_longos.manifesto, "LONGOS_INELEGIVEIS_FILE", inelegiveis_file),
+                patch.object(curadoria_longos.genai, "Client", side_effect=AssertionError("Não deveria chamar Gemini")),
+                patch.dict(os.environ, {"GEMINI_API_KEY": "fake-key"}),
+            ):
+                gerados2 = curadoria_longos.curar_e_renderizar_longo(limite=1, simular=False)
+
+            self.assertEqual(gerados2, 0)
+            self.assertIn("inelegível", buf2.getvalue().lower())
 
 
 if __name__ == "__main__":
