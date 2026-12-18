@@ -81,6 +81,59 @@ class TestManutencaoTecnica(unittest.TestCase):
             r'(?s)Register-ScheduledTask\s+`?\s*-TaskName\s+"PoliticaDireta_Pipeline_Kwai".*?-Settings\s+\$SettingsKwai\b',
         )
 
+    def test_agendar_pipelines_windows_suporta_modo_recuperacao_e_normal(self):
+        ps1_path = Path(pipeline_youtube.BASE_DIR) / "agendar_pipelines_windows.ps1"
+        ps1_txt = ps1_path.read_text(encoding="utf-8")
+
+        self.assertRegex(ps1_txt, r'(?s)param\s*\(.*?\[ValidateSet\("recuperacao",\s*"normal"\)\].*?\[string\]\$Modo\s*=\s*"recuperacao"')
+        self.assertIn("pipeline_youtube.py --fase publicar --por-dia 2 --limite 1 --sem-longos", ps1_txt)
+        self.assertIn('"pipeline_youtube.py --fase publicar"', ps1_txt)
+        self.assertIn('"pipeline_youtube.py --fase coleta"', ps1_txt)
+        self.assertIn('"pipeline_kwai.py"', ps1_txt)
+
+        comandos = []
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(pipeline_youtube, "LOGS_DIR", Path(tmp) / "logs"),
+            patch.object(pipeline_youtube, "LOCK_FILE", Path(tmp) / ".yt.lock"),
+            patch.object(
+                pipeline_youtube,
+                "_executar_etapa",
+                side_effect=lambda n, c, l, obrigatoria=False: comandos.append(list(c)) or True,
+            ),
+            patch.object(
+                sys,
+                "argv",
+                [
+                    "pipeline_youtube.py",
+                    "--fase",
+                    "publicar",
+                    "--por-dia",
+                    "2",
+                    "--limite",
+                    "1",
+                    "--sem-longos",
+                ],
+            ),
+        ):
+            pipeline_youtube.main()
+
+        cmds_pub = [c for c in comandos if "publicar_youtube.py" in c]
+        self.assertEqual(len(cmds_pub), 1)
+        self.assertEqual(
+            cmds_pub[0][1:],
+            [
+                "publicar_youtube.py",
+                "--todos",
+                "--por-dia",
+                "2",
+                "--limite",
+                "1",
+                "--somente-editados",
+                "--sem-longos",
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
