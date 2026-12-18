@@ -23,6 +23,7 @@ import json
 import os
 import re
 import shutil
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
@@ -88,6 +89,30 @@ def nome_arquivo_limpo(nome: str) -> str:
 # 2. LEITURA, ESCRITA E MIGRAÇÃO
 # =====================================================================
 
+_REPLACE_TENTATIVAS = 6
+_REPLACE_ESPERA_INICIAL = 0.2
+_REPLACE_ESPERA_MAXIMA = 1.0
+
+
+def _replace_atomico_com_retry(
+    src: Path,
+    dst: Path,
+    tentativas: int = _REPLACE_TENTATIVAS,
+    espera_inicial: float = _REPLACE_ESPERA_INICIAL,
+    espera_maxima: float = _REPLACE_ESPERA_MAXIMA,
+) -> None:
+    """Substitui dst por src com retry progressivo contra locks transitórios no Windows (ex.: Google Drive)."""
+    for tentativa in range(tentativas):
+        try:
+            os.replace(src, dst)
+            return
+        except (PermissionError, OSError):
+            if tentativa >= tentativas - 1:
+                raise
+            espera = min(espera_inicial * (tentativa + 1), espera_maxima)
+            time.sleep(espera)
+
+
 def salvar(tarefas: list[dict[str, Any]]) -> None:
     """Grava o manifesto de forma atômica (evita arquivo corrompido se interrompido)."""
     TEMP_DIR.mkdir(parents=True, exist_ok=True)
@@ -96,7 +121,7 @@ def salvar(tarefas: list[dict[str, Any]]) -> None:
         json.dumps(tarefas, indent=2, ensure_ascii=False),
         encoding="utf-8",
     )
-    os.replace(tmp, MANIFESTO_FILE)
+    _replace_atomico_com_retry(tmp, MANIFESTO_FILE)
 
 
 def atualizar_campos(updates_by_id: dict[str, dict[str, Any]]) -> int:
@@ -107,8 +132,6 @@ def atualizar_campos(updates_by_id: dict[str, dict[str, Any]]) -> int:
     """
     if not updates_by_id:
         return 0
-
-    import time
 
     TEMP_DIR.mkdir(parents=True, exist_ok=True)
     lock_path = TEMP_DIR / ".manifesto.lock"
@@ -239,7 +262,7 @@ def _salvar_mapa_json(alvo: Path, dados: dict[str, dict[str, Any]]) -> None:
         json.dumps(dados, indent=2, ensure_ascii=False),
         encoding="utf-8",
     )
-    os.replace(tmp, alvo)
+    _replace_atomico_com_retry(tmp, alvo)
 
 
 def _resolver_arquivo_vetados(vetados_file: Optional[Path]) -> Path:
