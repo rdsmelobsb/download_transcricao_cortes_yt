@@ -8,11 +8,13 @@ atualiza o manifesto com data/hora exata de publicação.
 """
 
 import argparse
+import json
 import os
 import re
 import subprocess
 import sys
 import time
+import unicodedata
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
@@ -83,19 +85,132 @@ def obter_servico_youtube():
 
 
 # =====================================================================
-# 3. UTILITÁRIOS DE METADADOS
+# 3. UTILITÁRIOS DE METADADOS E SANITIZAÇÃO
 # =====================================================================
 
-def formatar_titulo_video(tarefa: dict[str, Any]) -> str:
-    """Formata o título respeitando o limite de 100 caracteres. Se for Short, inclui #Shorts."""
-    t = tarefa.get("title", "Vídeo Política Direta").strip()
-    if tarefa.get("tipo") == "longo":
-        return t[:100]
+MAX_TITLE_CHARS = 100
+MAX_DESC_CHARS = 4900
+MAX_DESC_BYTES = 4900
+MAX_TENTATIVAS_UPLOAD_400 = 2
+_CHARS_INVISIVEIS_PROIBIDOS = frozenset({"\ufeff", "\u200b", "\u200c", "\u2060", "\u00ad"})
 
-    if "#Shorts" not in t and "#shorts" not in t:
-        if len(t) + len(" #Shorts") <= 100:
-            t = f"{t} #Shorts"
-    return t[:100]
+
+def eh_tarefa_longo(tarefa: dict[str, Any]) -> bool:
+    """Identifica se a tarefa do manifesto representa um vídeo longo 16:9."""
+    return tarefa.get("tipo") == "longo" or tarefa.get("modo") == "16x9_longo"
+
+
+def _remover_controle_e_invisiveis(texto: str, preservar_quebra_tab: bool) -> str:
+    """Remove caracteres de controle (Cc) e invisíveis problemáticos, preservando emojis."""
+    saida: list[str] = []
+    for ch in texto:
+        if ch in _CHARS_INVISIVEIS_PROIBIDOS:
+            continue
+        if preservar_quebra_tab and ch in ("\n", "\t"):
+            saida.append(ch)
+            continue
+        if unicodedata.category(ch) == "Cc":
+            continue
+        saida.append(ch)
+    return "".join(saida)
+
+
+def _substituir_setas_e_brackets(texto: str) -> str:
+    s = (texto or "").replace("-->", "→").replace("->", "→").replace("=>", "→")
+    s = s.replace("<--", "←").replace("<-", "←")
+    return s.replace("<", "").replace(">", "")
+
+
+def sanitizar_descricao_youtube(
+    texto: str,
+    max_chars: int = MAX_DESC_CHARS,
+    max_bytes: int = MAX_DESC_BYTES,
+) -> str:
+    """
+    Sanitiza snippet.description para a YouTube Data API v3:
+    - Converte setas ASCII (->, -->, =>, <-, <--) em Unicode (→, ←).
+    - Remove quaisquer '<' e '>' remanescentes.
+    - Remove caracteres de controle e invisíveis (preservando '\\n', '\\t' e emojis).
+    - Trunca com segurança abaixo de max_chars e max_bytes UTF-8 (limite API: 5.000).
+    """
+    s = (texto or "").replace("\r\n", "\n").replace("\r", "\n")
+    s = _substituir_setas_e_brackets(s)
+    s = _remover_controle_e_invisiveis(s, preservar_quebra_tab=True).strip()
+
+    limite_chars = min(MAX_DESC_CHARS, max_chars, max_bytes)
+    if len(s) > limite_chars:
+        s = s[: max(0, limite_chars - 3)].rstrip() + "..."
+
+    while len(s.encode("utf-8")) > max_bytes and s:
+        base = s[:-3] if s.endswith("...") else s
+        if len(base) <= 1:
+            s = ""
+            break
+        s = base[:-1].rstrip() + "..."
+    return s
+
+
+def sanitizar_titulo_youtube(
+    texto: str,
+    max_chars: int = MAX_TITLE_CHARS,
+    preservar_shorts: Optional[bool] = None,
+) -> str:
+    """
+    Sanitiza snippet.title para a YouTube Data API v3:
+    - Remove '<', '>' e caracteres de controle/invisíveis.
+    - Garante comprimento <= 100 caracteres preservando o sufixo '#Shorts' quando aplicável.
+    """
+    s = (texto or "").replace("\r\n", " ").replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    s = _substituir_setas_e_brackets(s)
+    s = _remover_controle_e_invisiveis(s, preservar_quebra_tab=False)
+    s = re.sub(r"\s+", " ", s).strip()
+
+    tinha_sufixo_shorts = bool(re.search(r"(?i)(?:^|\s)#shorts$", s))
+    manter_shorts = (preservar_shorts is True) or (preservar_shorts is None and tinha_sufixo_shorts)
+
+    if manter_shorts:
+        base = re.sub(r"(?i)\s*#shorts$", "", s).strip()
+        if not base:
+            return "Vídeo Política Direta #Shorts"[:max_chars]
+        sufixo = " #Shorts"
+        if len(base) + len(sufixo) <= max_chars:
+            return f"{base}{sufixo}"
+        corte = max(0, max_chars - len(sufixo))
+        return f"{base[:corte].rstrip()}{sufixo}"
+
+    if not s:
+        return "Vídeo Política Direta"[:max_chars]
+    return s[:max_chars].rstrip()
+
+
+def sanitizar_metadados_youtube(
+    title: str,
+    description: str,
+    *,
+    max_title_chars: int = MAX_TITLE_CHARS,
+    max_desc_chars: int = MAX_DESC_CHARS,
+    max_desc_bytes: int = MAX_DESC_BYTES,
+    preservar_shorts: Optional[bool] = None,
+) -> tuple[str, str]:
+    """Centraliza a sanitização obrigatória de título e descrição antes de insert/update na API."""
+    titulo_limpo = sanitizar_titulo_youtube(
+        title,
+        max_chars=max_title_chars,
+        preservar_shorts=preservar_shorts,
+    )
+    desc_limpa = sanitizar_descricao_youtube(
+        description,
+        max_chars=max_desc_chars,
+        max_bytes=max_desc_bytes,
+    )
+    return titulo_limpo, desc_limpa
+
+
+def formatar_titulo_video(tarefa: dict[str, Any]) -> str:
+    """Formata e sanitiza o título respeitando <= 100 chars e preservando #Shorts em Shorts."""
+    t = tarefa.get("title", "Vídeo Política Direta").strip()
+    eh_longo = eh_tarefa_longo(tarefa)
+    return sanitizar_titulo_youtube(t, max_chars=MAX_TITLE_CHARS, preservar_shorts=not eh_longo)
 
 
 CTA_TELEGRAM_URL_PADRAO = "https://t.me/promosgeektech"
@@ -118,42 +233,29 @@ def construir_url_youtube(video_id: str, eh_longo: bool) -> str:
 
 def montar_tags_youtube(tarefa: dict[str, Any]) -> list[str]:
     """Combina tags_seo + hashtags da tarefa respeitando 15 tags e <= 480 chars."""
-    eh_longo = tarefa.get("tipo") == "longo"
+    eh_longo = eh_tarefa_longo(tarefa)
     tags_seo = list(tarefa.get("tags_seo") or [])
     tags_hash = re.findall(r"#(\w+)", tarefa.get("hashtags", ""))
     tags_padrao = ["PolíticaDireta", "Notícias"] if eh_longo else ["PolíticaDireta", "Shorts"]
+    tags_brutas = [
+        _remover_controle_e_invisiveis(_substituir_setas_e_brackets(str(tg)), preservar_quebra_tab=False).strip()
+        for tg in (tags_seo + tags_hash + tags_padrao)
+    ]
     return otimizador_youtube_ptbr.limpar_tags_seo(
-        tags_seo + tags_hash + tags_padrao,
+        [tg for tg in tags_brutas if tg],
         max_tags=15,
         max_chars_total=480,
     )
 
 
-def _sanitizar_descricao_youtube(texto: str, max_bytes: int = 4900) -> str:
-    """Sanitiza a descrição para a YouTube Data API v3 delegando a ponte_shorts_longos com fallback defensivo."""
-    try:
-        from ponte_shorts_longos import sanitizar_descricao_youtube
-
-        return sanitizar_descricao_youtube(texto, max_bytes=max_bytes)
-    except Exception:
-        s = (texto or "").replace("\r\n", "\n").replace("\r", "\n")
-        s = s.replace("-->", "→").replace("->", "→").replace("=>", "→").replace("<-", "←")
-        s = s.replace("<", "").replace(">", "")
-        s = "".join(
-            ch for ch in s
-            if ch in ("\n", "\t") or (ord(ch) >= 32 and ord(ch) != 127)
-        ).strip()
-        limite_chars = min(4990, max_bytes)
-        if len(s) > limite_chars:
-            s = s[: limite_chars - 3].rstrip() + "..."
-        while len(s.encode("utf-8")) > max_bytes:
-            s = s[:-4].rstrip() + "..."
-        return s
+def _sanitizar_descricao_youtube(texto: str, max_bytes: int = MAX_DESC_BYTES) -> str:
+    """Compatibilidade interna: delega para a função central sanitizar_descricao_youtube."""
+    return sanitizar_descricao_youtube(texto, max_chars=MAX_DESC_CHARS, max_bytes=max_bytes)
 
 
 def formatar_descricao_completa(tarefa: dict[str, Any], tarefas_manifesto: Optional[list[dict[str, Any]]] = None) -> str:
     """Monta a descrição otimizada (yt-seo + capítulos + CTA Telegram só em longos + ponte em Shorts)."""
-    eh_longo = tarefa.get("tipo") == "longo"
+    eh_longo = eh_tarefa_longo(tarefa)
     partes: list[str] = []
 
     topo = (tarefa.get("resumo_topo_seo") or "").strip() or (tarefa.get("titulo_capa") or "").strip()
@@ -223,7 +325,7 @@ def sincronizar_cortes_editados(
     atualizadas: list[dict[str, Any]] = []
 
     for t in tarefas:
-        if t.get("tipo") == "longo":
+        if eh_tarefa_longo(t):
             continue
         status = t.get("status")
         if status not in STATUS_SCAN_EDITADOS:
@@ -278,7 +380,7 @@ def deve_anexar_selo_short(
     forcar_selo_editados: bool = False,
 ) -> bool:
     """Define se o selo/vinheta 9:16 deve ser anexado ao final do vídeo no upload."""
-    if tarefa.get("tipo") == "longo":
+    if eh_tarefa_longo(tarefa):
         return False
     if bool(tarefa.get("editado_reelv3")) and not forcar_selo_editados:
         return False
@@ -295,7 +397,7 @@ def short_editado_valido(
     vídeos longos 16:9 passam sempre; Shorts precisam de editado_reelv3=True e
     arquivo válido dentro de temp/cortes_editados/.
     """
-    if tarefa.get("tipo") == "longo":
+    if eh_tarefa_longo(tarefa):
         return True
     if not bool(tarefa.get("editado_reelv3")):
         return False
@@ -394,6 +496,123 @@ def _anexar_selo_youtube_short(caminho_video: Path, id_tarefa: str) -> tuple[Pat
     return saida_yt, True
 
 
+def validar_upload_local(
+    tarefa: dict[str, Any],
+    tarefas_manifesto: Optional[list[dict[str, Any]]] = None,
+) -> tuple[bool, Optional[str], Optional[dict[str, Any]]]:
+    """
+    Valida localmente arquivo de vídeo e metadados sanitizados antes de qualquer
+    reagendamento ou chamada a videos().insert().
+    """
+    caminho_video = localizar_arquivo_video(tarefa)
+    if not caminho_video or not caminho_video.exists() or not caminho_video.is_file():
+        return False, "arquivo de vídeo não encontrado", None
+    try:
+        if caminho_video.stat().st_size <= 0:
+            return False, "arquivo de vídeo vazio (0 bytes)", None
+    except OSError as exc:
+        return False, f"erro ao acessar arquivo de vídeo: {exc}", None
+
+    eh_longo = eh_tarefa_longo(tarefa)
+    titulo_bruto = formatar_titulo_video(tarefa)
+    desc_bruta = formatar_descricao_completa(tarefa, tarefas_manifesto=tarefas_manifesto)
+    titulo_final, descricao_final = sanitizar_metadados_youtube(
+        titulo_bruto,
+        desc_bruta,
+        preservar_shorts=not eh_longo,
+    )
+
+    if not titulo_final or len(titulo_final) > MAX_TITLE_CHARS:
+        return False, "título inválido após sanitização", None
+    if "<" in titulo_final or ">" in titulo_final:
+        return False, "título contém '<' ou '>' após sanitização", None
+    if len(descricao_final) > MAX_DESC_CHARS or len(descricao_final.encode("utf-8")) > MAX_DESC_BYTES:
+        return False, "descrição excede o limite seguro da API", None
+    if "<" in descricao_final or ">" in descricao_final:
+        return False, "descrição contém '<' ou '>' após sanitização", None
+
+    tags = montar_tags_youtube(tarefa)
+    return True, None, {
+        "caminho_video": caminho_video,
+        "title": titulo_final,
+        "description": descricao_final,
+        "tags": tags,
+    }
+
+
+def _extrair_status_e_motivo_http(erro: Exception) -> tuple[int, str]:
+    status_http = 0
+    try:
+        status_http = int(getattr(getattr(erro, "resp", None), "status", 0) or 0)
+    except (TypeError, ValueError):
+        status_http = 0
+
+    motivo = ""
+    raw = getattr(erro, "content", None)
+    if raw:
+        try:
+            texto = raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+            dados = json.loads(texto)
+            err_obj = dados.get("error") if isinstance(dados, dict) else None
+            if isinstance(err_obj, dict):
+                erros = err_obj.get("errors") or []
+                reasons = [str(item.get("reason")) for item in erros if isinstance(item, dict) and item.get("reason")]
+                msg = str(err_obj.get("message") or "").strip()
+                if reasons and msg:
+                    motivo = f"{', '.join(reasons)}: {msg}"
+                elif reasons:
+                    motivo = ", ".join(reasons)
+                elif msg:
+                    motivo = msg
+        except Exception:
+            motivo = ""
+
+    if not motivo:
+        motivo = re.sub(r"\s+", " ", str(erro)).strip()[:300]
+    return status_http, motivo or f"HTTP {status_http}"
+
+
+def registrar_falha_upload_http(
+    tarefa: dict[str, Any],
+    erro: Exception,
+    max_tentativas_400: int = MAX_TENTATIVAS_UPLOAD_400,
+) -> dict[str, Any]:
+    """
+    Circuit-breaker para erros permanentes HTTP 400 na YouTube Data API v3.
+    Incrementa tentativas_upload, registra erro_upload_ultimo e marca status='erro_upload'
+    ao atingir max_tentativas_400 para evitar loops infinitos.
+    """
+    status_http, motivo = _extrair_status_e_motivo_http(erro)
+    if status_http != 400:
+        return {}
+
+    tentativas = int(tarefa.get("tentativas_upload") or 0) + 1
+    campos: dict[str, Any] = {
+        "tentativas_upload": tentativas,
+        "erro_upload_ultimo": f"HTTP 400 ({motivo}) em {manifesto.agora_iso()}",
+    }
+    if tentativas >= max_tentativas_400:
+        campos["status"] = manifesto.STATUS_ERRO_UPLOAD
+        campos["motivo_erro"] = f"HTTP 400: {motivo}"
+
+    tarefa.update(campos)
+    tid = tarefa.get("id")
+    if tid:
+        manifesto.atualizar_tarefa(str(tid), campos)
+
+    if campos.get("status") == manifesto.STATUS_ERRO_UPLOAD:
+        print(
+            f"🛑 Circuit-breaker [{tid}]: {tentativas} falha(s) HTTP 400 consecutiva(s). "
+            f"Marcado como status='{manifesto.STATUS_ERRO_UPLOAD}' ({motivo})."
+        )
+    else:
+        print(
+            f"⚠️  Falha HTTP 400 [{tid}] ({tentativas}/{max_tentativas_400}): {motivo}. "
+            "Registrado em erro_upload_ultimo."
+        )
+    return campos
+
+
 def fazer_upload_corte(
     youtube,
     tarefa: dict[str, Any],
@@ -406,16 +625,16 @@ def fazer_upload_corte(
     """
     Envia o corte para o YouTube via API e retorna o ID do vídeo publicado/agendado.
     """
-    caminho_video = localizar_arquivo_video(tarefa)
-    if not caminho_video or not caminho_video.exists():
-        print(f"❌ Erro [{tarefa['id']}]: Arquivo de vídeo renderizado não encontrado!")
+    valido, motivo_invalido, pacote = validar_upload_local(tarefa)
+    if not valido or pacote is None:
+        print(f"❌ Erro [{tarefa.get('id')}]: Validação local falhou ({motivo_invalido})!")
         return None
 
-    titulo_final = formatar_titulo_video(tarefa)
-    descricao_final = formatar_descricao_completa(tarefa)
-    eh_longo = tarefa.get("tipo") == "longo"
-
-    tags = montar_tags_youtube(tarefa)
+    caminho_video: Path = pacote["caminho_video"]
+    titulo_final: str = pacote["title"]
+    descricao_final: str = pacote["description"]
+    tags: list[str] = pacote["tags"]
+    eh_longo = eh_tarefa_longo(tarefa)
 
     body: dict[str, Any] = {
         "snippet": {
@@ -650,8 +869,10 @@ def corrigir_metadados_video_youtube(
 
     titulo_antigo = str(snippet_atual.get("title") or "")
     desc_antiga = str(snippet_atual.get("description") or "")
-    titulo_novo = _aplicar_substituicoes(titulo_antigo, substituicoes)[:100]
-    desc_nova = _sanitizar_descricao_youtube(_aplicar_substituicoes(desc_antiga, substituicoes))
+    titulo_novo, desc_nova = sanitizar_metadados_youtube(
+        _aplicar_substituicoes(titulo_antigo, substituicoes),
+        _aplicar_substituicoes(desc_antiga, substituicoes),
+    )
 
     alterou_api = (titulo_novo != titulo_antigo) or (desc_nova != desc_antiga)
     resultado: dict[str, Any] = {
@@ -799,6 +1020,11 @@ def main() -> None:
         help="Desativa a verificação e reagendamento inteligente de cortes quentes no YouTube.",
     )
     parser.add_argument(
+        "--permitir-reagendamento",
+        action="store_true",
+        help="Habilita explicitamente a reorganização automática de grade via videos().update() (desativada por padrão).",
+    )
+    parser.add_argument(
         "--min-afinidade",
         type=int,
         default=85,
@@ -839,6 +1065,11 @@ def main() -> None:
         "--somente-editados",
         action="store_true",
         help="Publica Shorts apenas a partir de temp/cortes_editados/ (vídeos longos 16:9 continuam publicando normalmente).",
+    )
+    parser.add_argument(
+        "--sem-longos",
+        action="store_true",
+        help="Ignora itens tipo=='longo' / modo=='16x9_longo' (publica apenas Shorts).",
     )
     parser.add_argument(
         "--forcar-selo-editados",
@@ -951,6 +1182,13 @@ def main() -> None:
                 "aguardando edição em temp/cortes_editados/ ignorado(s)."
             )
 
+    if args.sem_longos:
+        antes_longos = len(renderizadas_com_arquivo)
+        renderizadas_com_arquivo = [t for t in renderizadas_com_arquivo if not eh_tarefa_longo(t)]
+        ignorados_longos = antes_longos - len(renderizadas_com_arquivo)
+        if ignorados_longos > 0:
+            print(f"🎯 Modo --sem-longos: {ignorados_longos} vídeo(s) longo(s) 16:9 ignorado(s).")
+
     # Portão editorial antes da publicação (bloqueia cortes com baixa afinidade ou FORA_DO_NICHO)
     def _passa_afinidade_yt(tarefa: dict[str, Any]) -> bool:
         if args.ids:
@@ -987,8 +1225,8 @@ def main() -> None:
             sys.exit(1)
     elif args.todos or args.simular:
         if args.limite and args.limite >= 2:
-            longos_disp = [t for t in renderizadas if t.get("tipo") == "longo"]
-            shorts_disp = [t for t in renderizadas if t.get("tipo") != "longo"]
+            longos_disp = [t for t in renderizadas if eh_tarefa_longo(t)]
+            shorts_disp = [t for t in renderizadas if not eh_tarefa_longo(t)]
             if longos_disp:
                 selecionadas = longos_disp[:1] + shorts_disp[: args.limite - 1]
             else:
@@ -1028,6 +1266,20 @@ def main() -> None:
         print("Nenhum corte selecionado.")
         sys.exit(0)
 
+    # Validação local obrigatória de arquivos e metadados antes de qualquer reagendamento ou upload
+    selecionadas_validas: list[dict[str, Any]] = []
+    for item in selecionadas:
+        valido, motivo_val, _ = validar_upload_local(item, tarefas_manifesto=tarefas)
+        if not valido:
+            print(f"❌ Ignorando [{item.get('id')}] na pré-validação local: {motivo_val}")
+            continue
+        selecionadas_validas.append(item)
+
+    selecionadas = selecionadas_validas
+    if not selecionadas:
+        print("⚠️ Nenhum corte válido após validação local de arquivos e metadados.")
+        sys.exit(0)
+
     offset_dias = 1 if args.amanha else 0
     agendar = not args.imediato and not args.privado
 
@@ -1035,8 +1287,8 @@ def main() -> None:
     slots_ocupados_extra: list[datetime] = []
     slots_liberados: list[datetime] = []
 
-    # Reorganiza slots no YouTube apenas para os cortes selecionados quando houver agendamento
-    if agendar and not args.sem_reorganizar and not args.ids:
+    # Reorganiza slots no YouTube apenas quando --permitir-reagendamento for explicitamente ativado
+    if agendar and args.permitir_reagendamento and not args.sem_reorganizar and not args.ids:
         try:
             import reagendador_youtube
             remanejamentos = reagendador_youtube.reorganizar_grade_youtube(
@@ -1047,6 +1299,7 @@ def main() -> None:
                 por_dia=args.por_dia,
                 slots_custom=args.slots,
                 intervalo_min_minutos=args.intervalo_min,
+                validador_novo=lambda item: validar_upload_local(item, tarefas_manifesto=tarefas)[:2],
             )
             chave_ok = "simulado" if args.simular else "executado"
             for r in remanejamentos:
@@ -1113,7 +1366,7 @@ def main() -> None:
         for tarefa, dt_brt, _ in plano:
             arq = localizar_arquivo_video(tarefa)
             nome_arq = arq.name if arq else "(não encontrado)"
-            if tarefa.get("tipo") == "longo":
+            if eh_tarefa_longo(tarefa):
                 modo_label = "[LONGO 16:9]"
             elif deve_anexar_selo_short(tarefa, forcar_selo_editados=args.forcar_selo_editados):
                 modo_label = "[COM SELO 9:16]"
@@ -1160,13 +1413,14 @@ def main() -> None:
                 )
                 break
             print(f"❌ Erro HTTP da API do YouTube em [{tarefa['id']}]: {e}")
+            registrar_falha_upload_http(tarefa, e)
             continue
         except Exception as e:
             print(f"❌ Erro inesperado ao enviar [{tarefa['id']}]: {e}")
             continue
 
         if video_id:
-            eh_longo_item = tarefa.get("tipo") == "longo"
+            eh_longo_item = eh_tarefa_longo(tarefa)
             campos_yt: dict[str, Any] = {
                 "status": manifesto.STATUS_PUBLICADO,
                 "youtube_video_id": video_id,

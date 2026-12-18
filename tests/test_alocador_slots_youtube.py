@@ -310,6 +310,7 @@ class TestAlocadorSlotsYoutube(unittest.TestCase):
             tmp = Path(tmpdir)
             out_dir = tmp / "cortes_prontos"
             out_dir.mkdir()
+            criado_recente = datetime.now().isoformat(timespec="seconds")
             tarefas = []
             for i in range(1, 5):
                 mp4 = out_dir / f"corte_t_{i}_v.mp4"
@@ -322,7 +323,7 @@ class TestAlocadorSlotsYoutube(unittest.TestCase):
                         "arquivo_final": f"cortes_prontos/{mp4.name}",
                         "nota_afinidade": 95,
                         "packaging_score": 90,
-                        "criado_em": "2026-12-05T16:00:00",
+                        "criado_em": criado_recente,
                         "title": f"LULA ao vivo {i}",
                         "video_path": f"v_{i}.mp4",
                     }
@@ -334,6 +335,7 @@ class TestAlocadorSlotsYoutube(unittest.TestCase):
                 chamadas_reorg.append(list(kwargs["cortes_novos_renderizados"]))
                 return []
 
+            # 1. Por padrão (sem --permitir-reagendamento), não chama reorganizar_grade_youtube
             with (
                 patch.object(publicar_youtube, "BASE_DIR", tmp),
                 patch.object(publicar_youtube, "OUTPUT_DIR", out_dir),
@@ -349,10 +351,9 @@ class TestAlocadorSlotsYoutube(unittest.TestCase):
                     publicar_youtube.main()
                 self.assertEqual(cm.exception.code, 0)
 
-            self.assertEqual(len(chamadas_reorg), 1)
-            self.assertEqual(len(chamadas_reorg[0]), 2)
+            self.assertEqual(len(chamadas_reorg), 0)
 
-            # Com --imediato, não deve chamar reorganizar_grade_youtube
+            # 2. Com --permitir-reagendamento, seleciona o limite antes de reorganizar
             chamadas_reorg.clear()
             with (
                 patch.object(publicar_youtube, "BASE_DIR", tmp),
@@ -362,7 +363,44 @@ class TestAlocadorSlotsYoutube(unittest.TestCase):
                 patch.object(
                     sys,
                     "argv",
-                    ["publicar_youtube.py", "--todos", "--imediato", "--limite", "2", "--simular"],
+                    [
+                        "publicar_youtube.py",
+                        "--todos",
+                        "--por-dia",
+                        "6",
+                        "--limite",
+                        "2",
+                        "--permitir-reagendamento",
+                        "--simular",
+                    ],
+                ),
+            ):
+                with self.assertRaises(SystemExit) as cm:
+                    publicar_youtube.main()
+                self.assertEqual(cm.exception.code, 0)
+
+            self.assertEqual(len(chamadas_reorg), 1)
+            self.assertEqual(len(chamadas_reorg[0]), 2)
+
+            # 3. Mesmo com --permitir-reagendamento, --imediato não chama reorganizar_grade_youtube
+            chamadas_reorg.clear()
+            with (
+                patch.object(publicar_youtube, "BASE_DIR", tmp),
+                patch.object(publicar_youtube, "OUTPUT_DIR", out_dir),
+                patch.object(publicar_youtube.manifesto, "carregar", return_value=tarefas),
+                patch("reagendador_youtube.reorganizar_grade_youtube", side_effect=fake_reorg),
+                patch.object(
+                    sys,
+                    "argv",
+                    [
+                        "publicar_youtube.py",
+                        "--todos",
+                        "--imediato",
+                        "--limite",
+                        "2",
+                        "--permitir-reagendamento",
+                        "--simular",
+                    ],
                 ),
             ):
                 with self.assertRaises(SystemExit) as cm:

@@ -27,6 +27,7 @@ from googleapiclient.errors import HttpError
 
 import manifesto
 from curadoria_longos import DURACAO_MINIMA_LONGO_SEG
+from publicar_youtube import sanitizar_descricao_youtube, sanitizar_metadados_youtube
 
 BASE_DIR = Path(__file__).resolve().parent
 TEMP_DIR = BASE_DIR / "temp"
@@ -37,6 +38,7 @@ CHECKLIST_FILE = OUTPUT_DIR / "ponte_shorts_longos.md"
 
 PERCENTIL_QUENTE = 0.90
 JANELA_DIAS_QUENTE = 7
+JANELA_PROTECAO_HORAS = 48
 PISO_MINIMO_VIEWS_QUENTE = 50
 MAX_OPS_POR_EXECUCAO = 3
 MAX_CHAR_DESCRICAO = 5000
@@ -97,12 +99,47 @@ def _eh_video_publico_agora(tarefa: dict[str, Any], agora_utc: Optional[datetime
     return True
 
 
-def _data_referencia_tarefa(tarefa: dict[str, Any]) -> Optional[datetime]:
-    for campo in ("agendado_para_utc", "publishAt", "publicado_em", "criado_em"):
+def _data_publicacao_utc(tarefa: dict[str, Any]) -> Optional[datetime]:
+    """Retorna a data/hora de publicação real do Short em UTC (naive)."""
+    for campo in ("agendado_para_utc", "publishAt"):
         dt = _parsear_dt(tarefa.get(campo))
         if dt is not None:
             return dt
+
+    dt_brt = _parsear_dt(tarefa.get("agendado_para_brt"))
+    if dt_brt is not None:
+        return dt_brt + timedelta(hours=3)
+
+    for campo in ("publicado_em", "criado_em"):
+        val = tarefa.get(campo)
+        if not val:
+            continue
+        s = str(val).strip()
+        dt = _parsear_dt(s)
+        if dt is not None:
+            if not s.endswith("Z") and "+" not in s and "-" not in s[10:]:
+                return dt + timedelta(hours=3)
+            return dt
     return None
+
+
+def short_em_janela_protecao(
+    tarefa: dict[str, Any],
+    agora_utc: Optional[datetime] = None,
+    janela_horas: float = JANELA_PROTECAO_HORAS,
+) -> tuple[bool, Optional[float]]:
+    """
+    Indica se o Short ainda está na janela inicial de proteção (< 48h da publicação),
+    período em que mutações via videos().update() devem ser evitadas.
+    """
+    if janela_horas <= 0:
+        return False, None
+    agora_ref = agora_utc or datetime.now(timezone.utc).replace(tzinfo=None)
+    dt_pub = _data_publicacao_utc(tarefa)
+    if dt_pub is None:
+        return False, None
+    idade_horas = (agora_ref - dt_pub).total_seconds() / 3600.0
+    return idade_horas < janela_horas, idade_horas
 
 
 def selecionar_shorts_quentes(
@@ -215,29 +252,12 @@ def encontrar_longo_relacionado(
     return melhor
 
 
-def sanitizar_descricao_youtube(texto: str, max_bytes: int = 4900) -> str:
-    """
-    Sanitiza snippet.description para a YouTube Data API v3:
-    - Substitui setas ASCII (->, -->, =>, <-) por equivalentes Unicode seguros.
-    - Remove '<' e '>' residuais (proibidos pela API, causam 400 invalidDescription).
-    - Remove caracteres de controle (preservando '\\n' e '\\t').
-    - Trunca com margem de segurança abaixo de 5.000 chars e 5.000 bytes UTF-8.
-    """
-    s = (texto or "").replace("\r\n", "\n").replace("\r", "\n")
-    s = s.replace("-->", "→").replace("->", "→").replace("=>", "→").replace("<-", "←")
-    s = s.replace("<", "").replace(">", "")
-    s = "".join(
-        ch for ch in s
-        if ch in ("\n", "\t") or (ord(ch) >= 32 and ord(ch) != 127)
-    ).strip()
-
-    limite_chars = min(MAX_CHAR_DESCRICAO - 10, max_bytes)
-    if len(s) > limite_chars:
-        s = s[: limite_chars - 3].rstrip() + "..."
-
-    while len(s.encode("utf-8")) > max_bytes:
-        s = s[:-4].rstrip() + "..."
-    return s
+def _data_referencia_tarefa(tarefa: dict[str, Any]) -> Optional[datetime]:
+    for campo in ("agendado_para_utc", "publishAt", "publicado_em", "criado_em"):
+        dt = _parsear_dt(tarefa.get(campo))
+        if dt is not None:
+            return dt
+    return None
 
 
 def montar_descricao_com_ponte(
@@ -463,13 +483,22 @@ def aplicar_pontes(
     max_ops: int = MAX_OPS_POR_EXECUCAO,
     simular: bool = False,
     agora: Optional[datetime] = None,
+    min_idade_horas: float = JANELA_PROTECAO_HORAS,
 ) -> dict[str, int]:
     """
     Aplica a ponte Short -> Longo na descricao e playlist para Shorts quentes
     que possuem longo relacionado publico e ainda nao tem ponte aplicada.
+    Bloqueia mutacoes via videos().update() em Shorts publicados ha menos de 48h.
     """
-    resumo = {"aplicadas": 0, "puladas_sem_longo": 0, "erros_cota": 0, "erros_http": 0}
-    shorts_quentes = selecionar_shorts_quentes(tarefas, agora=agora)
+    agora_utc = agora or datetime.now(timezone.utc).replace(tzinfo=None)
+    resumo = {
+        "aplicadas": 0,
+        "puladas_janela_48h": 0,
+        "puladas_sem_longo": 0,
+        "erros_cota": 0,
+        "erros_http": 0,
+    }
+    shorts_quentes = selecionar_shorts_quentes(tarefas, agora=agora_utc)
     updates: dict[str, dict[str, Any]] = {}
     playlists_inseridas: set[str] = set()
 
@@ -480,7 +509,21 @@ def aplicar_pontes(
         if ponte_atual.get("descricao_atualizada_em"):
             continue
 
-        match = encontrar_longo_relacionado(short, tarefas, agora=agora)
+        bloqueado_48h, idade_h = short_em_janela_protecao(
+            short,
+            agora_utc=agora_utc,
+            janela_horas=min_idade_horas,
+        )
+        if bloqueado_48h:
+            resumo["puladas_janela_48h"] += 1
+            idade_txt = f"{idade_h:.1f}h" if idade_h is not None else "<48h"
+            print(
+                f"⏳ puladas_janela_48h: Short [{short.get('id')}] ({short.get('youtube_video_id')}) "
+                f"publicado há {idade_txt} (< {int(min_idade_horas)}h); mantendo descrição intocada."
+            )
+            continue
+
+        match = encontrar_longo_relacionado(short, tarefas, agora=agora_utc)
         if not match:
             resumo["puladas_sem_longo"] += 1
             continue
@@ -501,13 +544,29 @@ def aplicar_pontes(
             if not items:
                 continue
             snippet = dict(items[0]["snippet"])
-            snippet["title"] = snippet.get("title") or short.get("title") or "Short"
-            snippet["categoryId"] = snippet.get("categoryId") or "25"
-            snippet["description"] = montar_descricao_com_ponte(
+
+            if _data_publicacao_utc(short) is None and min_idade_horas > 0:
+                dt_api = _parsear_dt(snippet.get("publishedAt"))
+                if dt_api is not None:
+                    idade_api_h = (agora_utc - dt_api).total_seconds() / 3600.0
+                    if idade_api_h < min_idade_horas:
+                        resumo["puladas_janela_48h"] += 1
+                        print(
+                            f"⏳ puladas_janela_48h: Short [{short.get('id')}] ({sid}) "
+                            f"publicado na API há {idade_api_h:.1f}h (< {int(min_idade_horas)}h); pulando update."
+                        )
+                        continue
+
+            titulo_bruto = snippet.get("title") or short.get("title") or "Short"
+            desc_com_ponte = montar_descricao_com_ponte(
                 snippet.get("description", ""),
                 url_longo=url_longo,
                 titulo_longo=longo.get("title", ""),
             )
+            titulo_limpo, desc_limpa = sanitizar_metadados_youtube(titulo_bruto, desc_com_ponte)
+            snippet["title"] = titulo_limpo
+            snippet["categoryId"] = snippet.get("categoryId") or "25"
+            snippet["description"] = desc_limpa
             youtube.videos().update(
                 part="snippet",
                 body={"id": sid, "snippet": snippet},

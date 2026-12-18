@@ -15,7 +15,7 @@ Permite inspecionar vídeos agendados no YouTube com data/hora futura e:
 import argparse
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import googleapiclient.errors
 
@@ -23,6 +23,8 @@ import agendador
 import manifesto
 import ponderador_fila
 from publicar_youtube import obter_servico_youtube
+
+MAX_REAGENDAMENTOS_POR_VIDEO = 1
 
 
 def parsear_data_brt(dt_str: Optional[str]) -> Optional[datetime]:
@@ -111,13 +113,32 @@ def reorganizar_grade_youtube(
     por_dia: int = 6,
     slots_custom: Optional[str] = None,
     intervalo_min_minutos: int = agendador.INTERVALO_MINIMO_PADRAO_MIN,
+    max_reagendamentos: int = MAX_REAGENDAMENTOS_POR_VIDEO,
+    validador_novo: Optional[Callable[[dict[str, Any]], tuple[bool, Optional[str]]]] = None,
 ) -> list[dict[str, Any]]:
     """
     Avalia a fila de agendados futuros no YouTube vs cortes novos renderizados.
     Se um corte novo tiver score_dinamico significativamente superior a um corte já agendado,
     propõe ou executa o reagendamento dos slots sem gerar colisões.
+    Nunca reagenda antes de validar os cortes novos (quando validador_novo é informado) e
+    bloqueia qualquer vídeo que já tenha atingido max_reagendamentos.
     """
     agora = agora or datetime.now()
+    cortes_novos_validos = list(cortes_novos_renderizados)
+    if validador_novo is not None:
+        cortes_novos_validos = []
+        for c_novo in cortes_novos_renderizados:
+            ok, motivo = validador_novo(c_novo)
+            if ok:
+                cortes_novos_validos.append(c_novo)
+            else:
+                print(
+                    f"⏭️  Corte novo [{c_novo.get('id')}] reprovado na pré-validação "
+                    f"({motivo}); nenhum vídeo existente será reagendado por ele."
+                )
+        if not cortes_novos_validos:
+            return []
+
     agendados_futuros = obter_agendados_futuros(tarefas_manifesto, agora=agora)
 
     if not agendados_futuros:
@@ -127,7 +148,7 @@ def reorganizar_grade_youtube(
 
     # Anota _score_dinamico e _temperatura mantendo agendados_futuros em ordem cronológica
     ponderador_fila.rankear_tarefas(agendados_futuros, agora=agora)
-    novos_ranqueados = ponderador_fila.rankear_tarefas(cortes_novos_renderizados, agora=agora)
+    novos_ranqueados = ponderador_fila.rankear_tarefas(cortes_novos_validos, agora=agora)
 
     # Identifica cortes novos super-quentes (score >= 85 e temperatura >= 75)
     quentes_novos = [
@@ -142,6 +163,14 @@ def reorganizar_grade_youtube(
     for agendado in agendados_futuros:
         if not quentes_novos:
             break
+
+        qtd_reag = int(agendado.get("reagendamentos_count") or 0)
+        if qtd_reag >= max_reagendamentos:
+            print(
+                f"🔒 Vídeo [{agendado.get('id')}] já foi reagendado {qtd_reag}x "
+                f"(limite {max_reagendamentos}); bloqueando novo reagendamento."
+            )
+            continue
 
         dt_slot = agendado["_dt_agendado_brt"]
         if contagem_slots[dt_slot] > 1:
@@ -221,12 +250,15 @@ def reorganizar_grade_youtube(
         sucesso = atualizar_horario_youtube(youtube, yt_id, novo_iso_utc)
         if sucesso:
             novo_brt_str = novo_slot_antigo.strftime("%Y-%m-%d %H:%M")
+            novo_count = int(c_antigo.get("reagendamentos_count") or 0) + 1
             c_antigo["agendado_para_brt"] = novo_brt_str
             c_antigo["agendado_para_utc"] = novo_iso_utc
+            c_antigo["reagendamentos_count"] = novo_count
             c_antigo["_dt_agendado_brt"] = novo_slot_antigo
             updates_manifesto[c_antigo["id"]] = {
                 "agendado_para_brt": novo_brt_str,
                 "agendado_para_utc": novo_iso_utc,
+                "reagendamentos_count": novo_count,
             }
             r["executado"] = True
 
@@ -338,12 +370,15 @@ def resolver_colisoes_agenda(
         novo_utc = item["novo_slot_utc"]
         if atualizar_horario_youtube(youtube, t["youtube_video_id"], novo_utc):
             novo_brt_str = novo_slot.strftime("%Y-%m-%d %H:%M")
+            novo_count = int(t.get("reagendamentos_count") or 0) + 1
             t["agendado_para_brt"] = novo_brt_str
             t["agendado_para_utc"] = novo_utc
+            t["reagendamentos_count"] = novo_count
             t["_dt_agendado_brt"] = novo_slot
             updates_manifesto[t["id"]] = {
                 "agendado_para_brt": novo_brt_str,
                 "agendado_para_utc": novo_utc,
+                "reagendamentos_count": novo_count,
             }
             item["executado"] = True
 
