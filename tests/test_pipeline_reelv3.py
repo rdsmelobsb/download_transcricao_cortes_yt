@@ -1,6 +1,7 @@
 import contextlib
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -214,6 +215,8 @@ class TestCortesBruto16x9(unittest.TestCase):
             raw_srt = ws["fila_dir"] / f"{tid}.srt"
             self.assertTrue(raw_mp4.exists())
             self.assertGreater(raw_mp4.stat().st_size, 0)
+            self.assertLessEqual(raw_mp4.stat().st_size, cortes.BRUTO_16X9_LIMITE_BYTES)
+            self.assertFalse(raw_mp4.with_suffix(".tmp.mp4").exists())
 
             probe = _ffprobe_streams(raw_mp4)
             streams = probe.get("streams", [])
@@ -253,23 +256,92 @@ class TestCortesBruto16x9(unittest.TestCase):
                 f"temp/fila_edicao/{tid}_raw16x9.mp4",
             )
 
-    def test_extrair_bruto_16x9_fallback_reencode_quando_copy_falha_ou_invalido(self):
+    def test_calcular_bitrate_video_bruto_16x9_por_duracao(self):
+        self.assertEqual(cortes.calcular_bitrate_video_bruto_16x9(40), 1100)
+        self.assertEqual(cortes.calcular_bitrate_video_bruto_16x9(75), 818)
+        self.assertEqual(cortes.calcular_bitrate_video_bruto_16x9(90), 663)
+        self.assertEqual(cortes.calcular_bitrate_video_bruto_16x9(140), 387)
+        self.assertEqual(cortes.calcular_bitrate_video_bruto_16x9(0.5), 1100)
+        self.assertEqual(cortes.calcular_bitrate_video_bruto_16x9(200), 350)
+
+    def test_extrair_bruto_16x9_comando_720p_e_replace_atomico_com_retry(self):
         with _workspace_isolado() as ws:
             origem = ws["temp_dir"] / "origem.mp4"
             origem.write_bytes(b"fake_input")
             saida = ws["fila_dir"] / "x1_raw16x9.mp4"
+            tmp_esperado = saida.with_suffix(".tmp.mp4")
 
             comandos_executados: list[list[str]] = []
 
             def fake_run(cmd, **kwargs):
                 comandos_executados.append(list(cmd))
-                if cmd[0] == "ffmpeg" and "-c" in cmd and "copy" in cmd:
-                    # Primeira tentativa (-c copy) produz arquivo vazio/inválido com rc=0
-                    saida.parent.mkdir(parents=True, exist_ok=True)
-                    saida.write_bytes(b"")
+                if cmd[0] == "ffmpeg":
+                    destino = Path(cmd[-1])
+                    destino.parent.mkdir(parents=True, exist_ok=True)
+                    destino.write_bytes(b"mp4_ok_720p" * 100)
                     return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-                if cmd[0] == "ffmpeg" and "libx264" in cmd:
-                    saida.write_bytes(b"valid_reencoded_mp4_bytes")
+                if cmd[0] == "ffprobe":
+                    payload = json.dumps(
+                        {"streams": [{"codec_type": "video", "width": 1280, "height": 720}]}
+                    )
+                    return subprocess.CompletedProcess(cmd, 0, stdout=payload, stderr="")
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="erro")
+
+            real_replace = os.replace
+            chamadas_replace = {"n": 0}
+
+            def replace_instavel(src, dst):
+                chamadas_replace["n"] += 1
+                if chamadas_replace["n"] <= 2:
+                    raise PermissionError(13, "Acesso negado")
+                return real_replace(src, dst)
+
+            with patch.object(cortes.subprocess, "run", side_effect=fake_run), patch.object(
+                cortes.os, "replace", side_effect=replace_instavel
+            ) as mock_replace, patch.object(cortes.time, "sleep") as mock_sleep:
+                ok = cortes.extrair_bruto_16x9(origem, 5.0, 75.0, saida)
+
+            self.assertTrue(ok)
+            ffmpeg_cmds = [c for c in comandos_executados if c[0] == "ffmpeg"]
+            self.assertEqual(len(ffmpeg_cmds), 1)
+            cmd = ffmpeg_cmds[0]
+            self.assertNotIn("copy", cmd)
+            self.assertIn("scale=-2:'min(720,ih)'", cmd)
+            self.assertIn("libx264", cmd)
+            self.assertIn("fast", cmd)
+            self.assertIn("-crf", cmd)
+            self.assertEqual(cmd[cmd.index("-crf") + 1], "24")
+            self.assertEqual(cmd[cmd.index("-maxrate") + 1], "818k")
+            self.assertEqual(cmd[cmd.index("-bufsize") + 1], "1636k")
+            self.assertEqual(cmd[cmd.index("-pix_fmt") + 1], "yuv420p")
+            self.assertEqual(cmd[cmd.index("-c:a") + 1], "aac")
+            self.assertEqual(cmd[cmd.index("-b:a") + 1], "96k")
+            self.assertEqual(cmd[cmd.index("-ar") + 1], "48000")
+            self.assertEqual(cmd[cmd.index("-movflags") + 1], "+faststart")
+            self.assertEqual(Path(cmd[-1]), tmp_esperado)
+            self.assertEqual(mock_replace.call_count, 3)
+            self.assertEqual([round(c.args[0], 4) for c in mock_sleep.call_args_list], [0.2, 0.4])
+            self.assertTrue(saida.exists())
+            self.assertFalse(tmp_esperado.exists())
+
+    def test_extrair_bruto_16x9_fallback_quando_excede_9_5_mb(self):
+        with _workspace_isolado() as ws:
+            origem = ws["temp_dir"] / "origem.mp4"
+            origem.write_bytes(b"fake_input")
+            saida = ws["fila_dir"] / "fb_raw16x9.mp4"
+            tmp_esperado = saida.with_suffix(".tmp.mp4")
+
+            comandos_ffmpeg: list[list[str]] = []
+            tamanho_pass1 = 11 * 1024 * 1024
+            tamanho_pass2 = 8 * 1024 * 1024
+
+            def fake_run(cmd, **kwargs):
+                if cmd[0] == "ffmpeg":
+                    comandos_ffmpeg.append(list(cmd))
+                    destino = Path(cmd[-1])
+                    destino.parent.mkdir(parents=True, exist_ok=True)
+                    tamanho = tamanho_pass1 if len(comandos_ffmpeg) == 1 else tamanho_pass2
+                    destino.write_bytes(b"\0" * tamanho)
                     return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
                 if cmd[0] == "ffprobe":
                     payload = json.dumps(
@@ -279,16 +351,50 @@ class TestCortesBruto16x9(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="erro")
 
             with patch.object(cortes.subprocess, "run", side_effect=fake_run):
-                ok = cortes.extrair_bruto_16x9(origem, 5.0, 5.0, saida)
+                ok = cortes.extrair_bruto_16x9(origem, 0.0, 75.0, saida)
 
             self.assertTrue(ok)
-            ffmpeg_cmds = [c for c in comandos_executados if c[0] == "ffmpeg"]
-            self.assertEqual(len(ffmpeg_cmds), 2)
-            self.assertIn("copy", ffmpeg_cmds[0])
-            self.assertIn("libx264", ffmpeg_cmds[1])
-            cmd_reencode_str = " ".join(ffmpeg_cmds[1])
-            self.assertNotIn("crop=", cmd_reencode_str)
-            self.assertNotIn("scale=", cmd_reencode_str)
+            self.assertEqual(len(comandos_ffmpeg), 2)
+            cmd1, cmd2 = comandos_ffmpeg
+            self.assertIn("-crf", cmd1)
+            self.assertEqual(cmd1[cmd1.index("-maxrate") + 1], "818k")
+            self.assertNotIn("-crf", cmd2)
+            self.assertIn("-b:v", cmd2)
+            v_fb = int(cmd2[cmd2.index("-b:v") + 1].rstrip("k"))
+            self.assertLess(v_fb, 818)
+            self.assertEqual(cmd2[cmd2.index("-maxrate") + 1], f"{v_fb}k")
+            self.assertEqual(cmd2[cmd2.index("-bufsize") + 1], f"{2 * v_fb}k")
+            self.assertEqual(saida.stat().st_size, tamanho_pass2)
+            self.assertFalse(tmp_esperado.exists())
+
+    def test_extrair_bruto_16x9_falha_quando_fallback_tambem_excede_9_5_mb(self):
+        with _workspace_isolado() as ws:
+            origem = ws["temp_dir"] / "origem.mp4"
+            origem.write_bytes(b"fake_input")
+            saida = ws["fila_dir"] / "fb_fail_raw16x9.mp4"
+            tmp_esperado = saida.with_suffix(".tmp.mp4")
+
+            tamanho_grande = 10 * 1024 * 1024
+
+            def fake_run(cmd, **kwargs):
+                if cmd[0] == "ffmpeg":
+                    destino = Path(cmd[-1])
+                    destino.parent.mkdir(parents=True, exist_ok=True)
+                    destino.write_bytes(b"\0" * tamanho_grande)
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                if cmd[0] == "ffprobe":
+                    payload = json.dumps(
+                        {"streams": [{"codec_type": "video", "width": 1280, "height": 720}]}
+                    )
+                    return subprocess.CompletedProcess(cmd, 0, stdout=payload, stderr="")
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="erro")
+
+            with patch.object(cortes.subprocess, "run", side_effect=fake_run):
+                ok = cortes.extrair_bruto_16x9(origem, 0.0, 75.0, saida)
+
+            self.assertFalse(ok)
+            self.assertFalse(tmp_esperado.exists())
+            self.assertFalse(saida.exists())
 
     def test_main_bruto16x9_cria_pastas_mesmo_com_zero_pendentes(self):
         with _workspace_isolado() as ws:

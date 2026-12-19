@@ -1,8 +1,10 @@
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -138,6 +140,144 @@ def selecionar_tarefas(
 # 4. HELPERS PARA MODO BRUTO 16:9 + SRT RECORTADO
 # =====================================================================
 
+BRUTO_16X9_ALVO_MB = 8.5
+BRUTO_16X9_LIMITE_MB = 9.5
+BRUTO_16X9_ALVO_BYTES = int(BRUTO_16X9_ALVO_MB * 1024 * 1024)
+BRUTO_16X9_LIMITE_BYTES = int(BRUTO_16X9_LIMITE_MB * 1024 * 1024)
+BRUTO_16X9_VBITRATE_MIN_KBPS = 350
+BRUTO_16X9_VBITRATE_MAX_KBPS = 1100
+BRUTO_16X9_VBITRATE_FALLBACK_MIN_KBPS = 150
+BRUTO_16X9_AUDIO_OVERHEAD_KBPS = 110
+_REPLACE_TENTATIVAS = 6
+_REPLACE_ESPERA_INICIAL = 0.2
+_REPLACE_ESPERA_MAXIMA = 1.0
+
+
+def calcular_bitrate_video_bruto_16x9(duracao_s: float) -> int:
+    """Calcula o bitrate de vídeo (kbps) para mirar ~8,5 MB sem estourar 9,5 MB."""
+    return min(
+        BRUTO_16X9_VBITRATE_MAX_KBPS,
+        max(
+            BRUTO_16X9_VBITRATE_MIN_KBPS,
+            int((BRUTO_16X9_ALVO_MB * 8192) / max(duracao_s, 1) - BRUTO_16X9_AUDIO_OVERHEAD_KBPS),
+        ),
+    )
+
+
+def _calcular_bitrate_fallback_bruto_16x9(
+    v_kbps: int,
+    tamanho_bytes: int,
+    duracao_s: float,
+) -> int:
+    """Reduz proporcionalmente o bitrate de vídeo para a passada de fallback."""
+    fator = BRUTO_16X9_ALVO_BYTES / max(tamanho_bytes, 1)
+    proporcional = int(v_kbps * min(fator, 0.9))
+    teorico = int(
+        (BRUTO_16X9_ALVO_MB * 8192) / max(duracao_s, 1) - BRUTO_16X9_AUDIO_OVERHEAD_KBPS
+    )
+    candidato = min(proporcional, teorico) if teorico > 0 else proporcional
+    novo_kbps = max(BRUTO_16X9_VBITRATE_FALLBACK_MIN_KBPS, candidato)
+    if v_kbps > BRUTO_16X9_VBITRATE_FALLBACK_MIN_KBPS and novo_kbps >= v_kbps:
+        novo_kbps = max(BRUTO_16X9_VBITRATE_FALLBACK_MIN_KBPS, v_kbps - 1)
+    return novo_kbps
+
+
+def _replace_atomico_com_retry(
+    src: Path,
+    dst: Path,
+    tentativas: int = _REPLACE_TENTATIVAS,
+    espera_inicial: float = _REPLACE_ESPERA_INICIAL,
+    espera_maxima: float = _REPLACE_ESPERA_MAXIMA,
+) -> None:
+    """Substitui dst por src com retry progressivo contra locks transitórios no Windows (ex.: Google Drive)."""
+    for tentativa in range(tentativas):
+        try:
+            os.replace(src, dst)
+            return
+        except (PermissionError, OSError):
+            if tentativa >= tentativas - 1:
+                raise
+            espera = min(espera_inicial * (tentativa + 1), espera_maxima)
+            time.sleep(espera)
+
+
+def obter_duracao_video(caminho: Path) -> Optional[float]:
+    """Retorna a duração do vídeo em segundos via ffprobe, ou None em caso de erro."""
+    try:
+        proc = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                str(caminho),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return None
+
+    if proc.returncode != 0:
+        return None
+
+    try:
+        duracao = float((proc.stdout or "").strip())
+    except ValueError:
+        return None
+
+    return duracao if duracao > 0 else None
+
+
+def _montar_cmd_bruto_16x9(
+    caminho_video: Path,
+    inicio: float,
+    duracao: float,
+    destino: Path,
+    v_kbps: int,
+    usar_crf: bool,
+) -> list[str]:
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-ss",
+        f"{inicio:.3f}",
+        "-i",
+        str(caminho_video),
+        "-t",
+        f"{duracao:.3f}",
+        "-vf",
+        "scale=-2:'min(720,ih)'",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "fast",
+    ]
+    if usar_crf:
+        cmd.extend(["-crf", "24", "-maxrate", f"{v_kbps}k", "-bufsize", f"{2 * v_kbps}k"])
+    else:
+        cmd.extend(["-b:v", f"{v_kbps}k", "-maxrate", f"{v_kbps}k", "-bufsize", f"{2 * v_kbps}k"])
+    cmd.extend(
+        [
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "96k",
+            "-ar",
+            "48000",
+            "-movflags",
+            "+faststart",
+            str(destino),
+        ]
+    )
+    return cmd
+
 def garantir_pastas_edicao(
     fila_dir: Optional[Path] = None,
     editados_dir: Optional[Path] = None,
@@ -209,75 +349,75 @@ def extrair_bruto_16x9(
     duracao: float,
     saida_video: Path,
 ) -> bool:
-    """Extrai trecho 16:9 sem corte vertical usando stream copy com fallback para re-encode rápido."""
+    """Extrai trecho 16:9 em 720p H.264/AAC com teto dinâmico < 9,5 MB e escrita atômica."""
     saida_video.parent.mkdir(parents=True, exist_ok=True)
+    tmp_video = saida_video.with_suffix(".tmp.mp4")
 
-    cmd_copy = [
-        "ffmpeg",
-        "-y",
-        "-ss",
-        f"{inicio:.3f}",
-        "-i",
-        str(caminho_video),
-        "-t",
-        f"{duracao:.3f}",
-        "-c",
-        "copy",
-        "-avoid_negative_ts",
-        "make_zero",
-        "-movflags",
-        "+faststart",
-        str(saida_video),
-    ]
     try:
-        proc_copy = subprocess.run(
-            cmd_copy,
-            capture_output=True,
-            text=True,
-            check=False,
+        v_kbps = calcular_bitrate_video_bruto_16x9(duracao)
+        cmd_inicial = _montar_cmd_bruto_16x9(
+            caminho_video,
+            inicio,
+            duracao,
+            tmp_video,
+            v_kbps=v_kbps,
+            usar_crf=True,
         )
-    except OSError:
-        return False
+        try:
+            proc_inicial = subprocess.run(
+                cmd_inicial,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except OSError:
+            return False
 
-    if proc_copy.returncode == 0 and _validar_video_16x9(saida_video):
+        if proc_inicial.returncode != 0 or not _validar_video_16x9(tmp_video):
+            return False
+
+        tamanho_bytes = tmp_video.stat().st_size
+        if tamanho_bytes > BRUTO_16X9_LIMITE_BYTES:
+            v_kbps_fallback = _calcular_bitrate_fallback_bruto_16x9(
+                v_kbps,
+                tamanho_bytes,
+                duracao,
+            )
+            cmd_fallback = _montar_cmd_bruto_16x9(
+                caminho_video,
+                inicio,
+                duracao,
+                tmp_video,
+                v_kbps=v_kbps_fallback,
+                usar_crf=False,
+            )
+            try:
+                proc_fallback = subprocess.run(
+                    cmd_fallback,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+            except OSError:
+                return False
+
+            if proc_fallback.returncode != 0 or not _validar_video_16x9(tmp_video):
+                return False
+            if tmp_video.stat().st_size > BRUTO_16X9_LIMITE_BYTES:
+                return False
+
+        try:
+            _replace_atomico_com_retry(tmp_video, saida_video)
+        except OSError:
+            return False
+
         return True
-
-    cmd_reencode = [
-        "ffmpeg",
-        "-y",
-        "-ss",
-        f"{inicio:.3f}",
-        "-i",
-        str(caminho_video),
-        "-t",
-        f"{duracao:.3f}",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "veryfast",
-        "-crf",
-        "20",
-        "-pix_fmt",
-        "yuv420p",
-        "-c:a",
-        "aac",
-        "-b:a",
-        "192k",
-        "-movflags",
-        "+faststart",
-        str(saida_video),
-    ]
-    try:
-        proc_reencode = subprocess.run(
-            cmd_reencode,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-    except OSError:
-        return False
-
-    return proc_reencode.returncode == 0 and _validar_video_16x9(saida_video)
+    finally:
+        if tmp_video.exists():
+            try:
+                tmp_video.unlink()
+            except OSError:
+                pass
 
 
 def localizar_srt_origem(
