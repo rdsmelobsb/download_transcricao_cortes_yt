@@ -112,6 +112,9 @@ def main() -> None:
     parser.add_argument("--max-ops-ponte", type=int, default=3, help="Máximo de pontes Shorts -> Longos por execução (padrão: 3).")
     parser.add_argument("--somente-editados", action="store_true", help="Publica somente cortes já editados/prontos (ativado automaticamente em --fase publicar).")
     parser.add_argument("--sem-longos", action="store_true", help="Ignora vídeos longos 16:9 na etapa publicar (publica apenas Shorts).")
+    parser.add_argument("--max-shorts-dia", type=int, default=0, help="Cota máxima diária de Shorts (0 desativa).")
+    parser.add_argument("--max-longos-dia", type=int, default=0, help="Cota máxima diária de vídeos longos 16:9 (0 desativa).")
+    parser.add_argument("--slots", type=str, default=None, help="Horários customizados em BRT separados por vírgula.")
     parser.add_argument("--sem-metricas", action="store_true", help="Pula a auditoria inicial de métricas.")
     parser.add_argument("--simular", action="store_true", help="Executa o upload final em modo --simular (dry-run).")
     args = parser.parse_args()
@@ -202,6 +205,12 @@ def main() -> None:
                 cmd_pub.append("--somente-editados")
             if args.sem_longos:
                 cmd_pub.append("--sem-longos")
+            if args.max_shorts_dia > 0:
+                cmd_pub.extend(["--max-shorts-dia", str(args.max_shorts_dia)])
+            if args.max_longos_dia > 0:
+                cmd_pub.extend(["--max-longos-dia", str(args.max_longos_dia)])
+            if args.slots:
+                cmd_pub.extend(["--slots", args.slots])
             if args.simular:
                 cmd_pub.append("--simular")
 

@@ -12,7 +12,7 @@ próximos dias respeitando:
 """
 
 from collections import defaultdict, deque
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any, Optional
 
 # Grades diárias pré-calibradas para YouTube Shorts (Horário de Brasília - UTC-3).
@@ -168,6 +168,30 @@ def _gerar_proximos_slots_livres(
     return livres
 
 
+def slots_livres_no_dia(
+    grade: list[str],
+    ocupados: list[datetime],
+    data_alvo: date,
+    agora: datetime,
+    intervalo_min_minutos: int = INTERVALO_MINIMO_PADRAO_MIN,
+) -> list[datetime]:
+    """Retorna os slots livres da grade especificamente em `data_alvo`, sem colisões."""
+    livres: list[datetime] = []
+    todos_ocupados = list(ocupados)
+    limite_minimo = agora + timedelta(minutes=FOLGA_MINIMA_AGORA_MIN)
+
+    for horario in grade:
+        h, m = map(int, horario.split(":"))
+        candidato = datetime(data_alvo.year, data_alvo.month, data_alvo.day, h, m, 0)
+        if candidato < limite_minimo:
+            continue
+        if not _tem_conflito(candidato, todos_ocupados, intervalo_min_minutos):
+            livres.append(candidato)
+            todos_ocupados.append(candidato)
+
+    return livres
+
+
 def _remover_uma_ocorrencia(lista: list[datetime], alvo: datetime) -> None:
     """Remove apenas a primeira ocorrência exata de `alvo` em `lista`, se existir."""
     for i, item in enumerate(lista):
@@ -224,6 +248,7 @@ def planejar_agenda(
     slots_reservados: Optional[dict[str, datetime]] = None,
     slots_ocupados_extra: Optional[list[datetime]] = None,
     slots_liberados: Optional[list[datetime]] = None,
+    usar_afinidade_horario: Optional[bool] = None,
 ) -> list[tuple[dict[str, Any], datetime, str]]:
     """
     Calcula o calendário sem colisões para todos os cortes selecionados.
@@ -270,9 +295,13 @@ def planejar_agenda(
     todos_ocupados.sort()
     fila = intercalar_por_origem(restantes) if intercalar else list(restantes)
 
-    usar_afinidade_horario = (grade == GRADES_POR_DIA[3])
+    usar_afinidade = (
+        usar_afinidade_horario
+        if usar_afinidade_horario is not None
+        else (grade == GRADES_POR_DIA[3])
+    )
 
-    if usar_afinidade_horario and fila:
+    if usar_afinidade and fila:
         limite_minimo = agora + timedelta(minutes=FOLGA_MINIMA_AGORA_MIN)
 
         # Agrupa por horario_sugerido e aplica rotação cíclica entre as faixas (11:30, 17:30, 20:30)

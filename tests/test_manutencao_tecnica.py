@@ -81,15 +81,20 @@ class TestManutencaoTecnica(unittest.TestCase):
             r'(?s)Register-ScheduledTask\s+`?\s*-TaskName\s+"PoliticaDireta_Pipeline_Kwai".*?-Settings\s+\$SettingsKwai\b',
         )
 
-    def test_agendar_pipelines_windows_suporta_modo_recuperacao_e_normal(self):
+    def test_agendar_pipelines_windows_suporta_modos_balanceado_recuperacao_e_normal(self):
         ps1_path = Path(pipeline_youtube.BASE_DIR) / "agendar_pipelines_windows.ps1"
         ps1_txt = ps1_path.read_text(encoding="utf-8")
 
-        self.assertRegex(ps1_txt, r'(?s)param\s*\(.*?\[ValidateSet\("recuperacao",\s*"normal"\)\].*?\[string\]\$Modo\s*=\s*"recuperacao"')
+        self.assertRegex(
+            ps1_txt,
+            r'(?s)param\s*\(.*?\[ValidateSet\("balanceado",\s*"recuperacao",\s*"normal"\)\].*?\[string\]\$Modo\s*=\s*"balanceado"',
+        )
+        self.assertIn("pipeline_youtube.py --fase publicar --por-dia 3 --limite 3 --max-shorts-dia 2 --max-longos-dia 1", ps1_txt)
         self.assertIn("pipeline_youtube.py --fase publicar --por-dia 2 --limite 1 --sem-longos", ps1_txt)
         self.assertIn('"pipeline_youtube.py --fase publicar"', ps1_txt)
         self.assertIn('"pipeline_youtube.py --fase coleta"', ps1_txt)
         self.assertIn('"pipeline_kwai.py"', ps1_txt)
+        self.assertIn('Enable-ScheduledTask -TaskName "PoliticaDireta_Pipeline_YouTube_Publicar"', ps1_txt)
 
         comandos = []
         with (
@@ -109,10 +114,13 @@ class TestManutencaoTecnica(unittest.TestCase):
                     "--fase",
                     "publicar",
                     "--por-dia",
-                    "2",
+                    "3",
                     "--limite",
+                    "3",
+                    "--max-shorts-dia",
+                    "2",
+                    "--max-longos-dia",
                     "1",
-                    "--sem-longos",
                 ],
             ),
         ):
@@ -126,13 +134,89 @@ class TestManutencaoTecnica(unittest.TestCase):
                 "publicar_youtube.py",
                 "--todos",
                 "--por-dia",
-                "2",
+                "3",
                 "--limite",
-                "1",
+                "3",
                 "--somente-editados",
-                "--sem-longos",
+                "--max-shorts-dia",
+                "2",
+                "--max-longos-dia",
+                "1",
             ],
         )
+
+    def test_cota_diaria_balanceada_2_shorts_1_longo_todos_cenarios(self):
+        import agendador
+        import publicar_youtube
+
+        grade = agendador.obter_grade_horarios(por_dia=3)
+
+        def _short(sid: str, h_sug: str = "11:30"):
+            return {"id": sid, "tipo": "short", "horario_sugerido": h_sug, "video_path": f"{sid}.mp4"}
+
+        def _longo(lid: str):
+            return {"id": lid, "tipo": "longo", "horario_sugerido": "19:30", "video_path": f"{lid}.mp4"}
+
+        def _pub(tid: str, tipo: str, agendado_brt: str):
+            return {"id": tid, "tipo": tipo, "status": "publicado", "agendado_para_brt": agendado_brt}
+
+        agora_1045 = datetime(2026, 12, 21, 10, 45, 0)
+        agora_1900 = datetime(2026, 12, 21, 19, 0, 0)
+
+        # Cenário 1: 10:45 com 3 Shorts + 2 Longos -> 2 Shorts + 1 Longo em 11:30, 17:30, 20:30
+        cand_1 = [_short("s1"), _short("s2"), _short("s3"), _longo("l1"), _longo("l2")]
+        sel_1, meta_1 = publicar_youtube.selecionar_por_cota_diaria(
+            cand_1, [], grade, agora_1045, max_shorts_dia=2, max_longos_dia=1, limite=3
+        )
+        self.assertEqual([x["id"] for x in sel_1], ["s1", "l1", "s2"])
+        self.assertEqual(meta_1["slots_livres_dia"], 3)
+        plano_1 = agendador.planejar_agenda([], sel_1, por_dia=3, agora=agora_1045, usar_afinidade_horario=False)
+        self.assertEqual([dt for _, dt, _ in plano_1], [
+            datetime(2026, 12, 21, 11, 30),
+            datetime(2026, 12, 21, 17, 30),
+            datetime(2026, 12, 21, 20, 30),
+        ])
+
+        # Cenário 2: 10:45 com 3 Shorts + 0 Longos -> 2 Shorts em 11:30 e 17:30, deixando 20:30 livre
+        cand_2 = [_short("s1"), _short("s2"), _short("s3")]
+        sel_2, _ = publicar_youtube.selecionar_por_cota_diaria(
+            cand_2, [], grade, agora_1045, max_shorts_dia=2, max_longos_dia=1, limite=3
+        )
+        self.assertEqual([x["id"] for x in sel_2], ["s1", "s2"])
+        plano_2 = agendador.planejar_agenda([], sel_2, por_dia=3, agora=agora_1045, usar_afinidade_horario=False)
+        self.assertEqual([dt for _, dt, _ in plano_2], [
+            datetime(2026, 12, 21, 11, 30),
+            datetime(2026, 12, 21, 17, 30),
+        ])
+
+        # Cenário 3: 19:00 após cenário 2 com 1 Longo novo -> 1 Longo em 20:30
+        man_3 = [_pub("s1", "short", "2026-12-21 11:30"), _pub("s2", "short", "2026-12-21 17:30")]
+        sel_3, _ = publicar_youtube.selecionar_por_cota_diaria(
+            [_short("s3"), _longo("l1")], man_3, grade, agora_1900, max_shorts_dia=2, max_longos_dia=1, limite=3
+        )
+        self.assertEqual([x["id"] for x in sel_3], ["l1"])
+        plano_3 = agendador.planejar_agenda(man_3, sel_3, por_dia=3, agora=agora_1900, usar_afinidade_horario=False)
+        self.assertEqual([dt for _, dt, _ in plano_3], [datetime(2026, 12, 21, 20, 30)])
+
+        # Cenário 4: 19:00 após cenário 1 (2/2 Shorts e 1/1 Longo) -> 0 itens
+        man_4 = [
+            _pub("s1", "short", "2026-12-21 11:30"),
+            _pub("l1", "longo", "2026-12-21 17:30"),
+            _pub("s2", "short", "2026-12-21 20:30"),
+        ]
+        sel_4, _ = publicar_youtube.selecionar_por_cota_diaria(
+            [_short("s3"), _longo("l2")], man_4, grade, agora_1900, max_shorts_dia=2, max_longos_dia=1, limite=3
+        )
+        self.assertEqual(sel_4, [])
+
+        # Cenário 5: 19:00 com 1 Short no dia, 0 Longos, 1 Short + 1 Longo disponíveis e 1 slot livre (20:30)
+        man_5 = [_pub("s1", "short", "2026-12-21 11:30")]
+        sel_5, _ = publicar_youtube.selecionar_por_cota_diaria(
+            [_short("s2"), _longo("l1")], man_5, grade, agora_1900, max_shorts_dia=2, max_longos_dia=1, limite=3
+        )
+        self.assertEqual([x["id"] for x in sel_5], ["l1"])
+        plano_5 = agendador.planejar_agenda(man_5, sel_5, por_dia=3, agora=agora_1900, usar_afinidade_horario=False)
+        self.assertEqual([dt for _, dt, _ in plano_5], [datetime(2026, 12, 21, 20, 30)])
 
 
 if __name__ == "__main__":

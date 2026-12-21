@@ -15,7 +15,7 @@ import subprocess
 import sys
 import time
 import unicodedata
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Optional
 
@@ -385,6 +385,113 @@ def deve_anexar_selo_short(
     if bool(tarefa.get("editado_reelv3")) and not forcar_selo_editados:
         return False
     return True
+
+
+def contar_publicados_no_dia(
+    tarefas_manifesto: list[dict[str, Any]],
+    data_alvo: date,
+) -> tuple[int, int]:
+    """Conta (qtd_shorts, qtd_longos) já publicados ou agendados em `data_alvo` (BRT)."""
+    shorts_dia = 0
+    longos_dia = 0
+
+    for t in tarefas_manifesto:
+        if t.get("status") != manifesto.STATUS_PUBLICADO:
+            continue
+
+        dt_dia: Optional[date] = None
+        agendado_brt = t.get("agendado_para_brt")
+        if agendado_brt:
+            try:
+                dt_dia = datetime.strptime(str(agendado_brt), "%Y-%m-%d %H:%M").date()
+            except ValueError:
+                pass
+
+        if dt_dia is None:
+            agendado_utc = t.get("agendado_para_utc")
+            if agendado_utc:
+                try:
+                    dt_utc = datetime.strptime(str(agendado_utc), "%Y-%m-%dT%H:%M:%SZ")
+                    dt_dia = (dt_utc - timedelta(hours=3)).date()
+                except ValueError:
+                    pass
+
+        if dt_dia is None:
+            publicado_em = t.get("publicado_em")
+            if publicado_em:
+                try:
+                    dt_dia = datetime.fromisoformat(str(publicado_em)).date()
+                except ValueError:
+                    pass
+
+        if dt_dia != data_alvo:
+            continue
+
+        if eh_tarefa_longo(t):
+            longos_dia += 1
+        else:
+            shorts_dia += 1
+
+    return shorts_dia, longos_dia
+
+
+def selecionar_por_cota_diaria(
+    renderizadas: list[dict[str, Any]],
+    tarefas_manifesto: list[dict[str, Any]],
+    grade: list[str],
+    agora: datetime,
+    offset_dias: int = 0,
+    intervalo_min_minutos: int = agendador.INTERVALO_MINIMO_PADRAO_MIN,
+    max_shorts_dia: int = 0,
+    max_longos_dia: int = 0,
+    limite: int = 0,
+    agendar: bool = True,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Seleciona Shorts e Longos respeitando a cota diária e os slots livres do dia alvo."""
+    data_alvo = (agora + timedelta(days=offset_dias)).date()
+    shorts_dia, longos_dia = contar_publicados_no_dia(tarefas_manifesto, data_alvo)
+
+    longos_disp = [t for t in renderizadas if eh_tarefa_longo(t)]
+    shorts_disp = [t for t in renderizadas if not eh_tarefa_longo(t)]
+
+    vagas_shorts = max(0, max_shorts_dia - shorts_dia) if max_shorts_dia > 0 else len(shorts_disp)
+    vagas_longos = max(0, max_longos_dia - longos_dia) if max_longos_dia > 0 else len(longos_disp)
+
+    if agendar:
+        ocupados = agendador.extrair_slots_ocupados(tarefas_manifesto, agora=agora)
+        slots_dia = agendador.slots_livres_no_dia(
+            grade=grade,
+            ocupados=ocupados,
+            data_alvo=data_alvo,
+            agora=agora,
+            intervalo_min_minutos=intervalo_min_minutos,
+        )
+        cap_slots = len(slots_dia)
+    else:
+        cap_slots = vagas_shorts + vagas_longos
+
+    cap = min(cap_slots, limite) if limite > 0 else cap_slots
+    meta: dict[str, Any] = {
+        "data_alvo": data_alvo,
+        "shorts_dia": shorts_dia,
+        "longos_dia": longos_dia,
+        "vagas_shorts": vagas_shorts,
+        "vagas_longos": vagas_longos,
+        "slots_livres_dia": cap_slots,
+    }
+
+    if cap <= 0 or (vagas_shorts == 0 and vagas_longos == 0):
+        return [], meta
+
+    pegos_shorts = shorts_disp[:vagas_shorts]
+    pegos_longos = longos_disp[:vagas_longos]
+
+    if shorts_dia > 0 and longos_dia == 0 and pegos_longos:
+        ordenados = pegos_longos[:1] + pegos_shorts + pegos_longos[1:]
+    else:
+        ordenados = pegos_shorts[:1] + pegos_longos[:1] + pegos_shorts[1:] + pegos_longos[1:]
+
+    return ordenados[:cap], meta
 
 
 def short_editado_valido(
@@ -1076,6 +1183,18 @@ def main() -> None:
         action="store_true",
         help="Sobrescreve o upload direto e anexa o selo 9:16 mesmo em Shorts editados pelo reelv3.",
     )
+    parser.add_argument(
+        "--max-shorts-dia",
+        type=int,
+        default=0,
+        help="Cota máxima diária de Shorts (0 desativa).",
+    )
+    parser.add_argument(
+        "--max-longos-dia",
+        type=int,
+        default=0,
+        help="Cota máxima diária de vídeos longos 16:9 (0 desativa).",
+    )
 
     args = parser.parse_args()
 
@@ -1224,7 +1343,42 @@ def main() -> None:
             print(f"❌ Nenhum corte renderizado encontrado para os IDs informados: {args.ids}")
             sys.exit(1)
     elif args.todos or args.simular:
-        if args.limite and args.limite >= 2:
+        cota_diaria_ativa = args.max_shorts_dia > 0 or args.max_longos_dia > 0
+        if cota_diaria_ativa:
+            offset_dias_sel = 1 if args.amanha else 0
+            agendar_sel = not args.imediato and not args.privado
+            candidatas_validas: list[dict[str, Any]] = []
+            for item in renderizadas:
+                valido, motivo_val, _ = validar_upload_local(item, tarefas_manifesto=tarefas)
+                if not valido:
+                    print(f"❌ Ignorando [{item.get('id')}] na pré-validação local: {motivo_val}")
+                    continue
+                candidatas_validas.append(item)
+            selecionadas, meta_cota = selecionar_por_cota_diaria(
+                renderizadas=candidatas_validas,
+                tarefas_manifesto=tarefas,
+                grade=grade,
+                agora=agora_dt,
+                offset_dias=offset_dias_sel,
+                intervalo_min_minutos=args.intervalo_min,
+                max_shorts_dia=args.max_shorts_dia,
+                max_longos_dia=args.max_longos_dia,
+                limite=args.limite,
+                agendar=agendar_sel,
+            )
+            print(
+                f"📊 Cota diária ({meta_cota['data_alvo'].strftime('%d/%m/%Y')}): "
+                f"Shorts {meta_cota['shorts_dia']}/{args.max_shorts_dia} | "
+                f"Longos {meta_cota['longos_dia']}/{args.max_longos_dia} | "
+                f"Slots livres: {meta_cota['slots_livres_dia']}"
+            )
+            if not selecionadas:
+                if meta_cota["slots_livres_dia"] <= 0:
+                    print("ℹ️  Sem slots livres no dia alvo para agendar novas publicações.")
+                else:
+                    print("ℹ️  Cota diária atingida (ou sem conteúdo elegível para as vagas restantes).")
+                sys.exit(0)
+        elif args.limite and args.limite >= 2:
             longos_disp = [t for t in renderizadas if eh_tarefa_longo(t)]
             shorts_disp = [t for t in renderizadas if not eh_tarefa_longo(t)]
             if longos_disp:
@@ -1334,6 +1488,7 @@ def main() -> None:
             slots_reservados=slots_reservados,
             slots_ocupados_extra=slots_ocupados_extra,
             slots_liberados=slots_liberados,
+            usar_afinidade_horario=False if (args.max_shorts_dia > 0 or args.max_longos_dia > 0) else None,
         )
         if args.limite and args.limite > 0:
             plano = plano[:args.limite]
