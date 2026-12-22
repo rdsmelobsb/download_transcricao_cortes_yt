@@ -218,6 +218,92 @@ class TestManutencaoTecnica(unittest.TestCase):
         plano_5 = agendador.planejar_agenda(man_5, sel_5, por_dia=3, agora=agora_1900, usar_afinidade_horario=False)
         self.assertEqual([dt for _, dt, _ in plano_5], [datetime(2026, 12, 21, 20, 30)])
 
+    def test_pausa_upload_youtube_72h_bloqueia_publicacao_mantem_coleta_bruta_e_expira(self):
+        from datetime import timedelta
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            lock_path = base / ".yt.lock"
+            logs_dir = base / "logs"
+            pausa_file = base / "pausa_youtube_upload.json"
+            t0 = datetime.now().astimezone()
+
+            with (
+                patch.object(pipeline_youtube, "LOGS_DIR", logs_dir),
+                patch.object(pipeline_youtube, "LOCK_FILE", lock_path),
+            ):
+                dados = pipeline_youtube.ativar_pausa_upload(72, agora=t0)
+                self.assertTrue(pausa_file.exists())
+                self.assertEqual(datetime.fromisoformat(dados["pausado_ate"]), t0 + timedelta(hours=72))
+
+                comandos_pub = []
+                with (
+                    patch.object(
+                        pipeline_youtube,
+                        "_executar_etapa",
+                        side_effect=lambda n, c, l, obrigatoria=False: comandos_pub.append(list(c)) or True,
+                    ),
+                    patch.object(sys, "argv", ["pipeline_youtube.py", "--fase", "publicar"]),
+                ):
+                    pipeline_youtube.main()
+                self.assertEqual(comandos_pub, [])
+
+                comandos_coleta = []
+                with (
+                    patch.object(
+                        pipeline_youtube,
+                        "_executar_etapa",
+                        side_effect=lambda n, c, l, obrigatoria=False: comandos_coleta.append(list(c[1:])) or True,
+                    ),
+                    patch.object(sys, "argv", ["pipeline_youtube.py", "--fase", "coleta"]),
+                ):
+                    pipeline_youtube.main()
+                self.assertEqual(
+                    [c[0] for c in comandos_coleta],
+                    ["download.py", "gerador_srt.py", "analisar_srt.py", "cortes.py", "limpeza.py"],
+                )
+                self.assertEqual(comandos_coleta[3], ["cortes.py", "--modo", "bruto16x9"])
+
+                comandos_completa = []
+                with (
+                    patch.object(
+                        pipeline_youtube,
+                        "_executar_etapa",
+                        side_effect=lambda n, c, l, obrigatoria=False: comandos_completa.append(list(c[1:])) or True,
+                    ),
+                    patch.object(sys, "argv", ["pipeline_youtube.py", "--fase", "completa"]),
+                ):
+                    pipeline_youtube.main()
+                self.assertEqual(
+                    [c[0] for c in comandos_completa],
+                    ["download.py", "gerador_srt.py", "analisar_srt.py", "cortes.py", "limpeza.py"],
+                )
+                self.assertEqual(comandos_completa[3], ["cortes.py", "--modo", "bruto16x9"])
+
+                # Após 72h, a pausa expira e o arquivo é removido automaticamente
+                self.assertIsNone(pipeline_youtube.obter_pausa_upload_ativa(agora=t0 + timedelta(hours=72, minutes=1)))
+                self.assertFalse(pausa_file.exists())
+
+                comandos_pos = []
+                with (
+                    patch.object(
+                        pipeline_youtube,
+                        "_executar_etapa",
+                        side_effect=lambda n, c, l, obrigatoria=False: comandos_pos.append(list(c[1:])) or True,
+                    ),
+                    patch.object(sys, "argv", ["pipeline_youtube.py", "--fase", "publicar"]),
+                ):
+                    pipeline_youtube.main()
+                self.assertEqual(
+                    [c[0] for c in comandos_pos],
+                    ["publicar_youtube.py", "ponte_shorts_longos.py", "limpeza.py"],
+                )
+
+                # Cancelamento manual
+                pipeline_youtube.ativar_pausa_upload(24, agora=t0)
+                self.assertTrue(pipeline_youtube.cancelar_pausa_upload())
+                self.assertFalse(pipeline_youtube.cancelar_pausa_upload())
+
 
 if __name__ == "__main__":
     unittest.main()
