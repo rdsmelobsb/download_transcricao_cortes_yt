@@ -87,6 +87,15 @@ def _execucao_nao_interativa(nao_interativo: Optional[bool] = None) -> bool:
         return True
 
 
+def _criar_http_youtube(timeout_seg: int = YOUTUBE_API_HTTP_TIMEOUT_SEG) -> httplib2.Http:
+    http_client = httplib2.Http(timeout=timeout_seg)
+    # 308 Resume Incomplete é usado pela Google Resumable Upload API (YouTube/Drive),
+    # não como redirect HTTP — manter 308 em redirect_codes quebra uploads > 1 chunk.
+    if hasattr(http_client, "redirect_codes"):
+        http_client.redirect_codes = http_client.redirect_codes - {308}
+    return http_client
+
+
 def obter_servico_youtube(
     nao_interativo: Optional[bool] = None,
     oauth_timeout_seg: int = OAUTH_SERVER_TIMEOUT_SEG,
@@ -150,7 +159,7 @@ def obter_servico_youtube(
 
     http_auth = google_auth_httplib2.AuthorizedHttp(
         creds,
-        http=httplib2.Http(timeout=YOUTUBE_API_HTTP_TIMEOUT_SEG),
+        http=_criar_http_youtube(YOUTUBE_API_HTTP_TIMEOUT_SEG),
     )
     return googleapiclient.discovery.build(
         API_SERVICE_NAME, API_VERSION, http=http_auth

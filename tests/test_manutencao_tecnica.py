@@ -364,6 +364,13 @@ class TestManutencaoTecnica(unittest.TestCase):
                 self.assertEqual(ctx.exception.code, 1)
                 mock_flow.assert_not_called()
 
+    def test_publicar_youtube_http_exclui_308_para_upload_resumable(self):
+        import publicar_youtube
+
+        http_client = publicar_youtube._criar_http_youtube()
+        self.assertEqual(http_client.timeout, publicar_youtube.YOUTUBE_API_HTTP_TIMEOUT_SEG)
+        self.assertNotIn(308, http_client.redirect_codes)
+
 
 if __name__ == "__main__":
     unittest.main()
