@@ -46,7 +46,7 @@ class TestManutencaoTecnica(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             lock_path = Path(tmp) / ".pipeline_youtube.lock"
-            lock_path.write_text("12345 | 2026-12-15T08:00:00", encoding="utf-8")
+            lock_path.write_text(f"{os.getpid()} | 2026-12-15T08:00:00", encoding="utf-8")
             agora = datetime.now().timestamp()
 
             with patch.object(pipeline_youtube, "LOCK_FILE", lock_path):
@@ -303,6 +303,66 @@ class TestManutencaoTecnica(unittest.TestCase):
                 pipeline_youtube.ativar_pausa_upload(24, agora=t0)
                 self.assertTrue(pipeline_youtube.cancelar_pausa_upload())
                 self.assertFalse(pipeline_youtube.cancelar_pausa_upload())
+
+    def test_adquirir_lock_substitui_lock_orfao_com_pid_morto(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_path = Path(tmp) / ".pipeline_youtube.lock"
+            lock_path.write_text("999999 | 2026-12-26T19:00:03", encoding="utf-8")
+            with (
+                patch.object(pipeline_youtube, "LOCK_FILE", lock_path),
+                patch.object(pipeline_youtube, "_processo_ativo", return_value=False),
+            ):
+                self.assertTrue(pipeline_youtube._adquirir_lock())
+                self.assertEqual(pipeline_youtube._ler_pid_lock(lock_path), os.getpid())
+
+    def test_executar_etapa_unbuffered_flush_e_timeout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log_file = Path(tmp) / "teste.log"
+            cmd = [
+                sys.executable,
+                "-c",
+                "import time; print('linha-antes-do-timeout'); time.sleep(10)",
+            ]
+            ok = pipeline_youtube._executar_etapa(
+                "Etapa lenta",
+                cmd,
+                log_file,
+                obrigatoria=False,
+                timeout_seg=0.6,
+            )
+            self.assertFalse(ok)
+            conteudo = log_file.read_text(encoding="utf-8")
+            self.assertIn("linha-antes-do-timeout", conteudo)
+            self.assertIn("TIMEOUT", conteudo)
+
+    def test_publicar_youtube_nao_interativo_falha_rapido_sem_abrir_navegador(self):
+        import publicar_youtube
+        from unittest.mock import MagicMock
+
+        creds_exp = MagicMock()
+        creds_exp.valid = False
+        creds_exp.expired = True
+        creds_exp.refresh_token = "fake_refresh"
+        creds_exp.refresh.side_effect = RuntimeError("invalid_grant")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            secrets = base / "client_secrets.json"
+            token = base / "token.json"
+            secrets.write_text("{}", encoding="utf-8")
+            token.write_text("{}", encoding="utf-8")
+
+            with (
+                patch.object(publicar_youtube, "CLIENT_SECRETS_FILE", secrets),
+                patch.object(publicar_youtube, "TOKEN_FILE", token),
+                patch.dict(os.environ, {"PIPELINE_NAO_INTERATIVO": "1"}, clear=False),
+                patch.object(publicar_youtube.Credentials, "from_authorized_user_file", return_value=creds_exp),
+                patch.object(publicar_youtube.google_auth_oauthlib.flow.InstalledAppFlow, "from_client_secrets_file") as mock_flow,
+            ):
+                with self.assertRaises(SystemExit) as ctx:
+                    publicar_youtube.obter_servico_youtube()
+                self.assertEqual(ctx.exception.code, 1)
+                mock_flow.assert_not_called()
 
 
 if __name__ == "__main__":

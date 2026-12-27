@@ -23,10 +23,14 @@ com lockfile anti-sobreposição e logs persistentes em logs/pipeline_youtube_YY
 """
 
 import argparse
+import atexit
+import ctypes
 import json
 import os
+import signal
 import subprocess
 import sys
+import threading
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Optional
@@ -36,6 +40,24 @@ LOGS_DIR = BASE_DIR / "logs"
 LOCK_FILE = BASE_DIR / "temp" / ".pipeline_youtube.lock"
 PAUSA_UPLOAD_FILE: Optional[Path] = None
 LOCK_TIMEOUT_SEGUNDOS = 4 * 3600
+
+TIMEOUT_ETAPA_PADRAO_SEG = 3600
+TIMEOUTS_ETAPA_SEG: dict[str, int] = {
+    "avaliar_metricas.py": 1200,
+    "ponte_shorts_longos.py": 900,
+    "download.py": 3600,
+    "gerador_srt.py": 7200,
+    "analisar_srt.py": 1800,
+    "cortes.py": 3600,
+    "curadoria_longos.py": 3600,
+    "publicar_youtube.py": 1800,
+    "limpeza.py": 600,
+}
+
+_PROC_ATUAL: Optional[subprocess.Popen] = None
+_LOG_FILE_ATUAL: Optional[Path] = None
+_LOCK_ADQUIRIDO_PID: Optional[int] = None
+_CONSOLE_CTRL_HANDLER_REF = None
 
 
 def _obter_arquivo_pausa_upload() -> Path:
@@ -111,34 +133,219 @@ def obter_pausa_upload_ativa(agora: Optional[datetime] = None) -> Optional[dict[
     return info
 
 
+def _ler_pid_lock(lock_path: Path) -> Optional[int]:
+    try:
+        conteudo = lock_path.read_text(encoding="utf-8").strip()
+        if not conteudo:
+            return None
+        primeiro = conteudo.split("|", 1)[0].strip()
+        pid = int(primeiro)
+        return pid if pid > 0 else None
+    except (OSError, ValueError):
+        return None
+
+
+def _processo_ativo(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    if os.name == "nt":
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        ERROR_ACCESS_DENIED = 5
+        STILL_ACTIVE = 259
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            return ctypes.get_last_error() == ERROR_ACCESS_DENIED
+        try:
+            exit_code = ctypes.c_ulong(0)
+            ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
+            return bool(ok and exit_code.value == STILL_ACTIVE)
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
 def _adquirir_lock() -> bool:
+    global _LOCK_ADQUIRIDO_PID
     LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
     if LOCK_FILE.exists():
         # Se o lock tem mais de 4 horas, considera órfão (crash anterior)
         idade_seg = datetime.now().timestamp() - LOCK_FILE.stat().st_mtime
         if idade_seg < LOCK_TIMEOUT_SEGUNDOS:
-            return False
+            pid_lock = _ler_pid_lock(LOCK_FILE)
+            if pid_lock is not None and not _processo_ativo(pid_lock):
+                print(
+                    f"⚠️ Lock órfão detectado (PID {pid_lock} não está ativo). "
+                    f"Substituindo {LOCK_FILE.name}...",
+                    flush=True,
+                )
+            else:
+                return False
     LOCK_FILE.write_text(f"{os.getpid()} | {datetime.now().isoformat()}", encoding="utf-8")
+    _LOCK_ADQUIRIDO_PID = os.getpid()
     return True
 
 
 def _liberar_lock() -> None:
+    global _LOCK_ADQUIRIDO_PID
     try:
         if LOCK_FILE.exists():
-            LOCK_FILE.unlink()
+            pid_lock = _ler_pid_lock(LOCK_FILE)
+            if pid_lock in (None, os.getpid()):
+                LOCK_FILE.unlink()
     except OSError:
         pass
+    finally:
+        _LOCK_ADQUIRIDO_PID = None
 
 
-def _executar_etapa(nome: str, cmd: list[str], log_file: Path, obrigatoria: bool = False) -> bool:
+def _encerrar_arvore_processo(proc: subprocess.Popen) -> None:
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            return
+        except Exception:
+            pass
+    try:
+        proc.terminate()
+        proc.wait(timeout=3)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
+def _registrar_evento_interrupcao(motivo: str) -> None:
+    msg = f"\n[{datetime.now().strftime('%H:%M:%S')}] 🛑 Pipeline interrompido ({motivo}). Liberando lock.\n"
+    try:
+        print(msg, end="", flush=True)
+    except Exception:
+        pass
+    if _LOG_FILE_ATUAL is not None:
+        try:
+            with _LOG_FILE_ATUAL.open("a", encoding="utf-8") as lf:
+                lf.write(msg)
+                lf.flush()
+        except Exception:
+            pass
+
+
+def _registrar_handlers_encerramento(log_file: Path) -> dict[str, Any]:
+    global _LOG_FILE_ATUAL, _CONSOLE_CTRL_HANDLER_REF
+    _LOG_FILE_ATUAL = log_file
+    atexit.register(_liberar_lock)
+
+    sinais_anteriores: dict[int, Any] = {}
+    sinais_alvo = [signal.SIGINT, signal.SIGTERM]
+    if hasattr(signal, "SIGBREAK"):
+        sinais_alvo.append(signal.SIGBREAK)
+
+    def _on_signal(signum, _frame):
+        proc = _PROC_ATUAL
+        if proc is not None:
+            _encerrar_arvore_processo(proc)
+        _registrar_evento_interrupcao(f"sinal {signum}")
+        _liberar_lock()
+        sys.exit(130)
+
+    for sig in sinais_alvo:
+        try:
+            sinais_anteriores[sig] = signal.getsignal(sig)
+            signal.signal(sig, _on_signal)
+        except (ValueError, OSError):
+            pass
+
+    console_cb = None
+    if os.name == "nt":
+        try:
+            HANDLER_ROUTINE = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_uint)
+
+            def _on_console_ctrl(ctrl_type: int) -> int:
+                if ctrl_type in (0, 1, 2, 5, 6):
+                    proc = _PROC_ATUAL
+                    if proc is not None:
+                        _encerrar_arvore_processo(proc)
+                    _registrar_evento_interrupcao(f"console ctrl={ctrl_type}")
+                    _liberar_lock()
+                return 0
+
+            console_cb = HANDLER_ROUTINE(_on_console_ctrl)
+            kernel32 = ctypes.windll.kernel32
+            if kernel32.SetConsoleCtrlHandler(console_cb, True):
+                _CONSOLE_CTRL_HANDLER_REF = console_cb
+            else:
+                console_cb = None
+        except Exception:
+            console_cb = None
+
+    return {"sinais": sinais_anteriores, "console_cb": console_cb}
+
+
+def _remover_handlers_encerramento(estado: dict[str, Any]) -> None:
+    global _LOG_FILE_ATUAL, _CONSOLE_CTRL_HANDLER_REF
+    for sig, prev in estado.get("sinais", {}).items():
+        try:
+            signal.signal(sig, prev)
+        except (ValueError, OSError):
+            pass
+    console_cb = estado.get("console_cb")
+    if os.name == "nt" and console_cb is not None:
+        try:
+            ctypes.windll.kernel32.SetConsoleCtrlHandler(console_cb, False)
+        except Exception:
+            pass
+    _CONSOLE_CTRL_HANDLER_REF = None
+    _LOG_FILE_ATUAL = None
+
+
+def _obter_timeout_etapa(cmd: list[str]) -> int:
+    for tok in cmd:
+        if str(tok).endswith(".py"):
+            nome = Path(tok).name
+            if nome in TIMEOUTS_ETAPA_SEG:
+                return TIMEOUTS_ETAPA_SEG[nome]
+    return TIMEOUT_ETAPA_PADRAO_SEG
+
+
+def _executar_etapa(
+    nome: str,
+    cmd: list[str],
+    log_file: Path,
+    obrigatoria: bool = False,
+    timeout_seg: Optional[float] = None,
+) -> bool:
+    global _PROC_ATUAL
     cabecalho = f"\n[{datetime.now().strftime('%H:%M:%S')}] ▶ ETAPA: {nome}\n"
     cabecalho += f"   Comando: {' '.join(cmd)}\n"
     print(cabecalho, end="", flush=True)
     with log_file.open("a", encoding="utf-8") as lf:
         lf.write(cabecalho)
+        lf.flush()
 
     env = os.environ.copy()
     env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUNBUFFERED"] = "1"
+    env["PIPELINE_NAO_INTERATIVO"] = "1"
+
+    limite_seg = _obter_timeout_etapa(cmd) if timeout_seg is None else timeout_seg
+    expirou = threading.Event()
 
     proc = subprocess.Popen(
         cmd,
@@ -148,20 +355,49 @@ def _executar_etapa(nome: str, cmd: list[str], log_file: Path, obrigatoria: bool
         text=True,
         encoding="utf-8",
         errors="replace",
+        bufsize=1,
         env=env,
     )
+    _PROC_ATUAL = proc
 
-    assert proc.stdout is not None
-    with log_file.open("a", encoding="utf-8") as lf:
-        for linha in proc.stdout:
-            print(linha, end="", flush=True)
-            lf.write(linha)
+    def _disparar_timeout() -> None:
+        expirou.set()
+        _encerrar_arvore_processo(proc)
+
+    timer: Optional[threading.Timer] = None
+    if limite_seg and limite_seg > 0:
+        timer = threading.Timer(limite_seg, _disparar_timeout)
+        timer.daemon = True
+        timer.start()
+
+    try:
+        assert proc.stdout is not None
+        with log_file.open("a", encoding="utf-8") as lf:
+            for linha in proc.stdout:
+                print(linha, end="", flush=True)
+                lf.write(linha)
+                lf.flush()
+    finally:
+        if timer is not None:
+            timer.cancel()
+        _PROC_ATUAL = None
 
     ret = proc.wait()
+    if expirou.is_set():
+        status_txt = f"[{datetime.now().strftime('%H:%M:%S')}] ⏱️ TIMEOUT ({int(limite_seg)}s): {nome} — processo encerrado.\n"
+        print(status_txt, end="", flush=True)
+        with log_file.open("a", encoding="utf-8") as lf:
+            lf.write(status_txt)
+            lf.flush()
+        if obrigatoria:
+            raise RuntimeError(f"Etapa obrigatória '{nome}' excedeu timeout de {int(limite_seg)}s.")
+        return False
+
     status_txt = f"[{datetime.now().strftime('%H:%M:%S')}] {'✅ OK' if ret == 0 else f'⚠️ FALHOU (exit={ret})'}: {nome}\n"
     print(status_txt, end="", flush=True)
     with log_file.open("a", encoding="utf-8") as lf:
         lf.write(status_txt)
+        lf.flush()
 
     if ret != 0 and obrigatoria:
         raise RuntimeError(f"Etapa obrigatória '{nome}' falhou com código {ret}.")
@@ -268,6 +504,7 @@ def main() -> None:
     with log_file.open("a", encoding="utf-8") as lf:
         lf.write(banner)
 
+    estado_handlers = _registrar_handlers_encerramento(log_file)
     try:
         if args.fase in ("coleta", "completa"):
             if somente_coleta_bruta:
@@ -405,6 +642,7 @@ def main() -> None:
                 log_file,
             )
     finally:
+        _remover_handlers_encerramento(estado_handlers)
         _liberar_lock()
         rodape = (
             "\n=========================================================================\n"
@@ -415,6 +653,7 @@ def main() -> None:
         print(rodape, end="", flush=True)
         with log_file.open("a", encoding="utf-8") as lf:
             lf.write(rodape)
+            lf.flush()
 
 
 if __name__ == "__main__":

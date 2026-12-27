@@ -19,9 +19,12 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Optional
 
+import google_auth_httplib2
 import google_auth_oauthlib.flow
 import googleapiclient.discovery
 import googleapiclient.errors
+import httplib2
+import requests
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from googleapiclient.http import MediaFileUpload
@@ -43,44 +46,114 @@ TOKEN_FILE = BASE_DIR / "token.json"
 SCOPES = ["https://www.googleapis.com/auth/youtube.force-ssl"]
 API_SERVICE_NAME = "youtube"
 API_VERSION = "v3"
+OAUTH_REFRESH_TIMEOUT_SEG = 30
+OAUTH_SERVER_TIMEOUT_SEG = 120
+YOUTUBE_API_HTTP_TIMEOUT_SEG = 120
 
 
 # =====================================================================
 # 2. AUTENTICAÇÃO OAUTH2 (GOOGLE)
 # =====================================================================
 
-def obter_servico_youtube():
+def _configurar_stdout_line_buffered() -> None:
+    try:
+        if hasattr(sys.stdout, "reconfigure"):
+            sys.stdout.reconfigure(line_buffering=True)
+    except Exception:
+        pass
+
+
+def _criar_request_oauth(timeout_seg: int = OAUTH_REFRESH_TIMEOUT_SEG) -> Request:
+    session = requests.Session()
+    orig_request = session.request
+
+    def _timed_request(*args, **kwargs):
+        kwargs.setdefault("timeout", timeout_seg)
+        return orig_request(*args, **kwargs)
+
+    session.request = _timed_request
+    return Request(session=session)
+
+
+def _execucao_nao_interativa(nao_interativo: Optional[bool] = None) -> bool:
+    if nao_interativo is not None:
+        return bool(nao_interativo)
+    env_flag = os.environ.get("PIPELINE_NAO_INTERATIVO", "").strip().lower()
+    if env_flag in ("1", "true", "yes", "sim"):
+        return True
+    try:
+        return not bool(sys.stdin and sys.stdin.isatty())
+    except (AttributeError, OSError, ValueError):
+        return True
+
+
+def obter_servico_youtube(
+    nao_interativo: Optional[bool] = None,
+    oauth_timeout_seg: int = OAUTH_SERVER_TIMEOUT_SEG,
+    forcar_reautenticacao: bool = False,
+):
     """Autentica o usuário via OAuth2 gerando e reutilizando o token.json."""
     if not CLIENT_SECRETS_FILE.exists():
-        print(f"❌ Arquivo '{CLIENT_SECRETS_FILE.name}' não encontrado na raiz do projeto!")
-        print("-> Baixe o JSON de credenciais OAuth (Desktop) no Google Cloud Console.")
+        print(f"❌ Arquivo '{CLIENT_SECRETS_FILE.name}' não encontrado na raiz do projeto!", flush=True)
+        print("-> Baixe o JSON de credenciais OAuth (Desktop) no Google Cloud Console.", flush=True)
         sys.exit(1)
 
     creds = None
-    if TOKEN_FILE.exists():
+    erro_refresh: Optional[Exception] = None
+    if not forcar_reautenticacao and TOKEN_FILE.exists():
         creds = Credentials.from_authorized_user_file(str(TOKEN_FILE), SCOPES)
 
     if not creds or not creds.valid:
         if creds and creds.expired and creds.refresh_token:
             try:
-                creds.refresh(Request())
+                creds.refresh(_criar_request_oauth())
             except Exception as e:
-                print(f"⚠️ Erro ao renovar token expirado: {e}")
+                erro_refresh = e
+                print(f"⚠️ Erro ao renovar token expirado: {e}", flush=True)
                 creds = None
 
         if not creds:
-            print("\n🔑 Iniciando autorização OAuth com a conta Google do YouTube...")
-            print("-> Uma janela do navegador será aberta para você confirmar a permissão.")
+            if _execucao_nao_interativa(nao_interativo) and not forcar_reautenticacao:
+                motivo = f" ({erro_refresh})" if erro_refresh is not None else " (ausente ou inválido)"
+                print(
+                    f"❌ Token OAuth inválido/expirado em '{TOKEN_FILE.name}'{motivo} "
+                    "em execução não interativa — abortando sem abrir navegador.",
+                    flush=True,
+                )
+                print(
+                    "-> Reautorize manualmente no terminal: "
+                    ".\\venv\\Scripts\\python.exe publicar_youtube.py --reautenticar",
+                    flush=True,
+                )
+                print(
+                    "-> No Google Cloud Console (OAuth consent screen), altere o app de "
+                    "'Testing' para 'In production' para evitar expiração semanal do refresh_token.",
+                    flush=True,
+                )
+                sys.exit(1)
+
+            print("\n🔑 Iniciando autorização OAuth com a conta Google do YouTube...", flush=True)
+            print("-> Uma janela do navegador será aberta para você confirmar a permissão.", flush=True)
             flow = google_auth_oauthlib.flow.InstalledAppFlow.from_client_secrets_file(
                 str(CLIENT_SECRETS_FILE), SCOPES
             )
-            creds = flow.run_local_server(port=0)
+            creds = flow.run_local_server(port=0, timeout_seconds=oauth_timeout_seg)
+            if not creds:
+                print(
+                    f"❌ Autorização OAuth não concluída dentro do limite de {oauth_timeout_seg}s.",
+                    flush=True,
+                )
+                sys.exit(1)
 
         TOKEN_FILE.write_text(creds.to_json(), encoding="utf-8")
-        print("✅ Autenticação realizada e salva em 'token.json'!\n")
+        print("✅ Autenticação realizada e salva em 'token.json'!\n", flush=True)
 
+    http_auth = google_auth_httplib2.AuthorizedHttp(
+        creds,
+        http=httplib2.Http(timeout=YOUTUBE_API_HTTP_TIMEOUT_SEG),
+    )
     return googleapiclient.discovery.build(
-        API_SERVICE_NAME, API_VERSION, credentials=creds
+        API_SERVICE_NAME, API_VERSION, http=http_auth
     )
 
 
@@ -1051,6 +1124,7 @@ def corrigir_metadados_video_youtube(
 # =====================================================================
 
 def main() -> None:
+    _configurar_stdout_line_buffered()
     parser = argparse.ArgumentParser(
         description="Publica/Agenda cortes renderizados no YouTube sem colisões de horário."
     )
@@ -1195,8 +1269,23 @@ def main() -> None:
         default=0,
         help="Cota máxima diária de vídeos longos 16:9 (0 desativa).",
     )
+    parser.add_argument(
+        "--nao-interativo",
+        action="store_true",
+        help="Falha imediatamente se o token OAuth estiver expirado/inválido, sem abrir navegador.",
+    )
+    parser.add_argument(
+        "--reautenticar",
+        action="store_true",
+        help="Força nova autorização OAuth no navegador, salva token.json e encerra sem publicar.",
+    )
 
     args = parser.parse_args()
+
+    if args.reautenticar:
+        obter_servico_youtube(nao_interativo=False, forcar_reautenticacao=True)
+        print("✅ Reautenticação concluída. Nenhum vídeo foi publicado.", flush=True)
+        sys.exit(0)
 
     # 1. Carrega manifesto
     try:
@@ -1539,7 +1628,9 @@ def main() -> None:
             sys.exit(0)
 
     # 4. Conecta à API do YouTube e executa os envios
-    youtube = obter_servico_youtube()
+    youtube = obter_servico_youtube(
+        nao_interativo=True if args.nao_interativo else None
+    )
     publicados_com_sucesso = 0
 
     print(f"\n🚀 Iniciando upload de {len(plano)} corte(s)...\n")

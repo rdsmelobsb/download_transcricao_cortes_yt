@@ -32,6 +32,8 @@ RELATORIO_MD = CORTES_PRONTOS_DIR / "relatorio_desempenho_yt.md"
 PADROES_JSON = PROMPTS_DIR / "padroes_vencedores.json"
 TOKEN_FILE = BASE_DIR / "token.json"
 SCOPES = ["https://www.googleapis.com/auth/youtube.force-ssl"]
+OAUTH_REFRESH_TIMEOUT_SEG = 30
+YOUTUBE_API_HTTP_TIMEOUT_SEG = 60
 
 
 class _SilentYdlLogger:
@@ -126,23 +128,54 @@ def esta_agendado_no_futuro(
 def _obter_servico_youtube_silencioso():
     """
     Carrega token.json e renova credenciais sem nunca abrir navegador OAuth.
-    Retorna None caso o token não exista ou não possa ser renovado.
+    Retorna None caso o token não exista ou não possa ser renovado, sempre
+    registrando aviso explícito no log antes de cair no fallback yt-dlp.
     """
     if not TOKEN_FILE.exists():
+        print(
+            "⚠️ [avaliar_metricas] Arquivo 'token.json' não encontrado — caindo no fallback yt-dlp.",
+            flush=True,
+        )
         return None
     try:
+        import google_auth_httplib2
         import googleapiclient.discovery
+        import httplib2
+        import requests
         from google.auth.transport.requests import Request
         from google.oauth2.credentials import Credentials
 
         creds = Credentials.from_authorized_user_file(str(TOKEN_FILE), SCOPES)
         if creds and creds.expired and creds.refresh_token:
-            creds.refresh(Request())
+            session = requests.Session()
+            orig_request = session.request
+
+            def _timed_request(*args, **kwargs):
+                kwargs.setdefault("timeout", OAUTH_REFRESH_TIMEOUT_SEG)
+                return orig_request(*args, **kwargs)
+
+            session.request = _timed_request
+            creds.refresh(Request(session=session))
             TOKEN_FILE.write_text(creds.to_json(), encoding="utf-8")
         if not creds or not creds.valid:
+            print(
+                "⚠️ [avaliar_metricas] Credenciais em 'token.json' inválidas ou sem refresh_token "
+                "— caindo no fallback yt-dlp. Reautorize com 'python publicar_youtube.py --reautenticar'.",
+                flush=True,
+            )
             return None
-        return googleapiclient.discovery.build("youtube", "v3", credentials=creds)
-    except Exception:
+        http_auth = google_auth_httplib2.AuthorizedHttp(
+            creds,
+            http=httplib2.Http(timeout=YOUTUBE_API_HTTP_TIMEOUT_SEG),
+        )
+        return googleapiclient.discovery.build("youtube", "v3", http=http_auth)
+    except Exception as e:
+        print(
+            f"⚠️ [avaliar_metricas] Falha ao renovar/autenticar 'token.json' "
+            f"({type(e).__name__}: {e}) — caindo no fallback yt-dlp. "
+            "Reautorize com 'python publicar_youtube.py --reautenticar'.",
+            flush=True,
+        )
         return None
 
 
@@ -287,8 +320,11 @@ def auditar_cortes_youtube(
                 mapa_resultados.update(api_res)
                 pendentes_ytdlp = [t for t in alvos_consulta if t["id"] not in mapa_resultados]
             except Exception as e:
-                if not silencioso:
-                    print(f"⚠️ Falha na YouTube Data API ({e}); usando fallback yt-dlp autenticado...")
+                print(
+                    f"⚠️ [avaliar_metricas] Falha na YouTube Data API ({e}); "
+                    "usando fallback yt-dlp autenticado...",
+                    flush=True,
+                )
                 pendentes_ytdlp = list(alvos_consulta)
 
     if pendentes_ytdlp:

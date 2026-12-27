@@ -193,6 +193,33 @@ class TestAvaliarMetricas(unittest.TestCase):
         self.assertEqual(resultados[0]["views"], 77)
         self.assertEqual(resultados[0]["status_video"], "publico")
 
+    def test_obter_servico_silencioso_loga_aviso_quando_refresh_falha(self):
+        import contextlib
+        import io
+        from google.oauth2.credentials import Credentials
+
+        creds_exp = MagicMock()
+        creds_exp.valid = False
+        creds_exp.expired = True
+        creds_exp.refresh_token = "fake_refresh"
+        creds_exp.refresh.side_effect = RuntimeError("invalid_grant: Token has been expired or revoked.")
+
+        buf = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            token = Path(tmp) / "token.json"
+            token.write_text("{}", encoding="utf-8")
+            with (
+                patch.object(avaliar_metricas, "TOKEN_FILE", token),
+                patch.object(Credentials, "from_authorized_user_file", return_value=creds_exp),
+                contextlib.redirect_stdout(buf),
+            ):
+                srv = avaliar_metricas._obter_servico_youtube_silencioso()
+
+        self.assertIsNone(srv)
+        saida = buf.getvalue()
+        self.assertIn("fallback yt-dlp", saida)
+        self.assertIn("invalid_grant", saida)
+
 
 if __name__ == "__main__":
     unittest.main()
