@@ -57,6 +57,14 @@ PADROES_TEMPORARIOS_TEMP: tuple[str, ...] = (
     "concat_yt_*.txt",
 )
 
+MIN_IDADE_PART_SEG_PADRAO: int = 2 * 3600
+
+PADROES_DOWNLOADS_PARCIAIS_TEMP: tuple[str, ...] = (
+    "*.part",
+    "*.part-Frag*",
+    "*.ytdl",
+)
+
 
 def _remover_arquivo_seguro(caminho: Path, simular: bool) -> tuple[bool, int, Optional[str]]:
     """Remove um arquivo em disco medindo seu tamanho; retorna (sucesso, bytes_liberados, erro)."""
@@ -442,8 +450,10 @@ def limpar_temporarios_internos(
     simular: bool = False,
     ignorar_lock: bool = False,
     lock_file: Optional[Path] = None,
+    min_idade_part_seg: int = MIN_IDADE_PART_SEG_PADRAO,
+    agora_ts: Optional[float] = None,
 ) -> dict[str, Any]:
-    """Remove sobras temporárias internas em temp/ preservando caches, .srt, .json e originais."""
+    """Remove sobras temporárias internas e downloads parciais antigos (*.part, *.part-Frag*, *.ytdl) em temp/."""
     resultado: dict[str, Any] = {
         "removidos": 0,
         "bytes_liberados": 0,
@@ -468,6 +478,31 @@ def limpar_temporarios_internos(
             vistos.add(caminho)
             if caminho.name in CACHES_PRESERVADOS_TEMP:
                 continue
+            ok, bytes_lib, err = _remover_arquivo_seguro(caminho, simular=simular)
+            if ok:
+                resultado["removidos"] += 1
+                resultado["bytes_liberados"] += bytes_lib
+                resultado["arquivos"].append(str(caminho))
+            else:
+                resultado["erros"] += 1
+                print(f"[limpeza] Aviso: falha ao remover {caminho.name}: {err}")
+
+    agora = time.time() if agora_ts is None else agora_ts
+    for padrao in PADROES_DOWNLOADS_PARCIAIS_TEMP:
+        for caminho in sorted(temp_dir.glob(padrao)):
+            if caminho in vistos or not caminho.is_file():
+                continue
+            if caminho.name in CACHES_PRESERVADOS_TEMP:
+                continue
+            try:
+                mtime = caminho.stat().st_mtime
+            except OSError as exc:
+                resultado["erros"] += 1
+                print(f"[limpeza] Aviso: falha ao ler data de {caminho.name}: {exc}")
+                continue
+            if (agora - mtime) < min_idade_part_seg:
+                continue
+            vistos.add(caminho)
             ok, bytes_lib, err = _remover_arquivo_seguro(caminho, simular=simular)
             if ok:
                 resultado["removidos"] += 1

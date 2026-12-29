@@ -428,6 +428,66 @@ class TestLimpezaTemporariosECli(unittest.TestCase):
             self.assertEqual(res_orfao["removidos"], 1)
             self.assertFalse(alvo.exists())
 
+    def test_remove_part_e_ytdl_antigos_preservando_downloads_recentes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            temp_dir = Path(tmp)
+            agora = time.time()
+            antigos = [
+                "20261224_abc.f616.mp4.part",
+                "20261224_abc.f616.mp4.part-Frag12",
+                "20261224_abc.mp4.ytdl",
+            ]
+            recentes = [
+                "20261229_ativo.f616.mp4.part",
+                "20261229_ativo.mp4.ytdl",
+            ]
+            normal = "20261229_completo.mp4"
+
+            for nome in antigos:
+                p = temp_dir / nome
+                p.write_bytes(b"a" * 100)
+                ts_antigo = agora - (3 * 3600)
+                os.utime(p, (ts_antigo, ts_antigo))
+            for nome in recentes:
+                p = temp_dir / nome
+                p.write_bytes(b"r" * 100)
+                ts_recente = agora - 300
+                os.utime(p, (ts_recente, ts_recente))
+            (temp_dir / normal).write_bytes(b"n" * 100)
+
+            res = limpeza.limpar_temporarios_internos(
+                temp_dir=temp_dir,
+                simular=False,
+                ignorar_lock=True,
+                agora_ts=agora,
+            )
+            self.assertEqual(res["removidos"], 3)
+            self.assertEqual(res["bytes_liberados"], 300)
+            self.assertEqual(res["erros"], 0)
+            for nome in antigos:
+                self.assertFalse((temp_dir / nome).exists(), f"Deveria ter removido {nome}")
+            for nome in recentes + [normal]:
+                self.assertTrue((temp_dir / nome).exists(), f"Deveria ter preservado {nome}")
+
+    def test_simular_nao_remove_part_antigos_mas_contabiliza(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            temp_dir = Path(tmp)
+            agora = time.time()
+            alvo = temp_dir / "20261224_abc.f616.mp4.part"
+            alvo.write_bytes(b"x" * 128)
+            ts_antigo = agora - (3 * 3600)
+            os.utime(alvo, (ts_antigo, ts_antigo))
+
+            res = limpeza.limpar_temporarios_internos(
+                temp_dir=temp_dir,
+                simular=True,
+                ignorar_lock=True,
+                agora_ts=agora,
+            )
+            self.assertEqual(res["removidos"], 1)
+            self.assertEqual(res["bytes_liberados"], 128)
+            self.assertTrue(alvo.exists())
+
     def test_cli_somente_cortes_e_simular_chamam_apenas_rotinas_esperadas(self):
         with patch("limpeza.executar_limpeza") as mock_exec:
             limpeza.main(["--somente-cortes", "--simular"])
